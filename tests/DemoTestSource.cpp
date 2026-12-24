@@ -1,14 +1,17 @@
-#include "waveform/DemoSource.hpp"
+#include "DemoTestSource.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
-namespace sv::demo {
+namespace sv::test {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
+constexpr double kSampleRate = 25'000'000.0;
+constexpr size_t kSampleCount = 250'000; // 10 ms at 25 MSa/s
+constexpr int kFrameCount = 6;
 
 class Noise {
 public:
@@ -43,7 +46,6 @@ double squareSignal(double t, Noise& noise) {
     for (int harmonic = 1; harmonic <= 11; harmonic += 2) {
         sum += std::sin(static_cast<double>(harmonic) * w) / static_cast<double>(harmonic);
     }
-    // Truncated Fourier series: smooth edges with a touch of authentic ringing.
     return 0.720 * (4.0 / kPi) * sum + 0.008 * noise.next();
 }
 
@@ -62,7 +64,6 @@ double burstSignal(double t, Noise& noise) {
     const double fps = 11200.0;
     const double burstPeriod = 0.00320;
     const double burstLength = 0.00122;
-
     double p = std::fmod(t + 0.00018, burstPeriod);
     if (p < 0.0) {
         p += burstPeriod;
@@ -77,7 +78,6 @@ double burstSignal(double t, Noise& noise) {
     double value = gate * 0.500 * envelope * std::sin(kTwoPi * fps * t);
     value += 0.010 * noise.next() + 0.006 * std::sin(kTwoPi * 190.0 * t);
 
-    // A repeating damped transient gives the channel a distinctive analog feel.
     const double glitchPeriod = 0.00410;
     double g = std::fmod(t + 0.00052, glitchPeriod);
     if (g < 0.0) {
@@ -92,7 +92,7 @@ double burstSignal(double t, Noise& noise) {
 std::shared_ptr<Capture> generateFrame(uint64_t index) {
     auto capture = std::make_shared<Capture>();
     capture->id = 1000 + index;
-    capture->sourceName = "Demo signal generator";
+    capture->sourceName = "Demo test source";
     capture->sampleRate = kSampleRate;
 
     const double phase = static_cast<double>(index) * 0.00055;
@@ -135,15 +135,34 @@ std::shared_ptr<Capture> generateFrame(uint64_t index) {
     return capture;
 }
 
-} // namespace
-
-std::vector<std::shared_ptr<Capture>> makeDemoFrames() {
-    std::vector<std::shared_ptr<Capture>> frames;
-    frames.reserve(kFrameCount);
-    for (int i = 0; i < kFrameCount; ++i) {
-        frames.push_back(generateFrame(static_cast<uint64_t>(i)));
-    }
+const std::vector<std::shared_ptr<Capture>>& demoFrames() {
+    static const std::vector<std::shared_ptr<Capture>> frames = [] {
+        std::vector<std::shared_ptr<Capture>> result;
+        result.reserve(kFrameCount);
+        for (int i = 0; i < kFrameCount; ++i) {
+            result.push_back(generateFrame(static_cast<uint64_t>(i)));
+        }
+        return result;
+    }();
     return frames;
 }
 
-} // namespace sv::demo
+} // namespace
+
+DemoTestSource::DemoTestSource() : frames_(&demoFrames()) {}
+
+std::shared_ptr<const Capture> DemoTestSource::frame(size_t index) const {
+    return (*frames_)[index % frames_->size()];
+}
+
+std::shared_ptr<Capture> DemoTestSource::initialCapture() const {
+    return std::make_shared<Capture>(*frame(0));
+}
+
+std::shared_ptr<Capture> DemoTestSource::acquire(std::string* /*error*/) {
+    index_ = (index_ + 1) % frames_->size();
+    ++acquireCount_;
+    return std::make_shared<Capture>(*frame(index_));
+}
+
+} // namespace sv::test

@@ -9,9 +9,9 @@ namespace sv {
 
 /// A source that can produce complete captures on demand.
 ///
-/// The UI is agnostic to where captures come from: the built-in demo ring is
-/// handled directly by App, while hardware sources (for example DSCope over
-/// USB) implement this interface and are injected through AppOptions.
+/// The UI is agnostic to where captures come from: DSCope USB implements this
+/// interface in production, while smoothview_ui_tests injects deterministic
+/// test-only sources. SmoothView itself contains no simulated signal source.
 class CaptureSource {
 public:
     virtual ~CaptureSource() = default;

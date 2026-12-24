@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.2.0
+    VERSION 0.3.0
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 
@@ -54,7 +54,6 @@ endif()
 
 add_library(smoothview_core STATIC
     src/waveform/Waveform.cpp
-    src/waveform/DemoSource.cpp
     src/hardware/DscopeProtocol.cpp
 )
 target_include_directories(smoothview_core
@@ -127,8 +126,14 @@ if(SMOOTHVIEW_BUILD_TESTS)
     smoothview_enable_warnings(smoothview_tests)
     add_test(NAME smoothview_tests COMMAND smoothview_tests)
 
-    add_executable(smoothview_ui_tests tests/ui_test_main.cpp)
-    target_include_directories(smoothview_ui_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_executable(smoothview_ui_tests
+        tests/ui_test_main.cpp
+        tests/DemoTestSource.cpp
+    )
+    target_include_directories(smoothview_ui_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
     target_link_libraries(smoothview_ui_tests PRIVATE smoothview_ui smoothview_render)
     smoothview_enable_warnings(smoothview_ui_tests)
     add_test(NAME smoothview_ui_tests COMMAND smoothview_ui_tests)

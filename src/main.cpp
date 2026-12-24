@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.2.0";
+constexpr const char* kVersion = "0.3.0";
 
 struct CommandLine {
     int width = 1500;
@@ -28,7 +28,7 @@ struct CommandLine {
     int screenshotFrames = 2;
     int screenshotDelayMs = 0;
 
-    std::string source = "demo";
+    std::string source = "dscope";
     std::string bitstreamPath;
     uint64_t sampleRateHz = 1'000'000;
     uint64_t samplesPerChannel = 8192;
@@ -38,14 +38,14 @@ struct CommandLine {
 
 void printUsage() {
     std::printf(
-        "SmoothView %s — direct-manipulation oscilloscope waveform UI\n"
+        "SmoothView %s — direct-manipulation DSCope oscilloscope UI\n"
         "\n"
         "Usage: SmoothView [options]\n"
         "  --width N                 Initial window width (default 1500)\n"
         "  --height N                Initial window height (default 940)\n"
         "  --allow-software          Allow SDL's software renderer as a last resort\n"
-        "  --paused                  Start with acquisition paused\n"
-        "  --source NAME             Capture source: demo (default) or dscope\n"
+        "  --paused                  Capture and show the first frame, then stay paused\n"
+        "  --source dscope           Capture source (only real DSCope hardware is supported)\n"
         "  --bitstream PATH          Vendor DSCope FPGA bitstream (needed if FPGA is unconfigured)\n"
         "  --rate HZ                 DSCope sample rate per channel (default 1000000)\n"
         "  --samples N               DSCope samples per channel (default 8192, multiple of 1024)\n"
@@ -70,7 +70,7 @@ void printUsage() {
         "Keyboard:\n"
         "  Space  run / pause      S  single shot       1-4  select channel\n"
         "  X  fit time             Y  fit voltage       R    reset view\n"
-        "  Esc  deselect channel   +/-  zoom time       Ctrl+C quit\n",
+        "  Esc  deselect channel   +/-  zoom time\n",
         kVersion);
 }
 
@@ -180,30 +180,30 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
         std::fprintf(stderr, "SmoothView: window size must be at least 800x600\n");
         return false;
     }
-    if (options.source != "demo" && options.source != "dscope") {
-        std::fprintf(stderr, "SmoothView: --source must be 'demo' or 'dscope'\n");
+    if (options.source != "dscope") {
+        std::fprintf(stderr,
+                     "SmoothView: only --source dscope (real DSCope hardware) is supported; "
+                     "the simulated demo source has been removed\n");
         return false;
     }
-    if (options.source == "dscope") {
-        if (options.sampleRateHz < 10'000 || options.sampleRateHz > 100'000'000) {
-            std::fprintf(stderr, "SmoothView: --rate must be between 10 kHz and 100 MHz\n");
-            return false;
-        }
-        if (options.samplesPerChannel < 1024 || options.samplesPerChannel % 1024 != 0 ||
-            options.samplesPerChannel > 4'000'000) {
-            std::fprintf(stderr,
-                         "SmoothView: --samples must be a multiple of 1024 in [1024, 4000000]\n");
-            return false;
-        }
-        if (!isSupportedVdiv(static_cast<uint64_t>(options.vdivMv))) {
-            std::fprintf(stderr,
-                         "SmoothView: --vdiv must be one of 10,20,50,100,200,500,1000,2000\n");
-            return false;
-        }
-        if (options.offset < 0 || options.offset > 255) {
-            std::fprintf(stderr, "SmoothView: --offset must be in [0, 255]\n");
-            return false;
-        }
+    if (options.sampleRateHz < 10'000 || options.sampleRateHz > 100'000'000) {
+        std::fprintf(stderr, "SmoothView: --rate must be between 10 kHz and 100 MHz\n");
+        return false;
+    }
+    if (options.samplesPerChannel < 1024 || options.samplesPerChannel % 1024 != 0 ||
+        options.samplesPerChannel > 4'000'000) {
+        std::fprintf(stderr,
+                     "SmoothView: --samples must be a multiple of 1024 in [1024, 4000000]\n");
+        return false;
+    }
+    if (!isSupportedVdiv(static_cast<uint64_t>(options.vdivMv))) {
+        std::fprintf(stderr,
+                     "SmoothView: --vdiv must be one of 10,20,50,100,200,500,1000,2000\n");
+        return false;
+    }
+    if (options.offset < 0 || options.offset > 255) {
+        std::fprintf(stderr, "SmoothView: --offset must be in [0, 255]\n");
+        return false;
     }
     return true;
 }
@@ -215,6 +215,45 @@ int main(int argc, char** argv) {
     if (!parseArgs(argc, argv, options)) {
         return 2;
     }
+
+    // Acquire real hardware data before creating any window. There is no
+    // simulated-signal fallback: if the DSCope source is unavailable, exit
+    // with a clear error instead of showing synthetic waveforms.
+    std::shared_ptr<sv::CaptureSource> captureSource;
+    std::shared_ptr<sv::Capture> initialCapture;
+#ifdef SMOOTHVIEW_HAVE_LIBUSB
+    sv::DscopeConfig config;
+    config.bitstreamPath = options.bitstreamPath;
+    config.sampleRateHz = options.sampleRateHz;
+    config.samplesPerChannel = options.samplesPerChannel;
+    config.vdivMv = static_cast<uint16_t>(options.vdivMv);
+    config.offset = static_cast<uint16_t>(options.offset);
+    auto source = std::make_shared<sv::DscopeSource>(config);
+    std::string sourceError;
+    if (!source->open(&sourceError)) {
+        std::fprintf(stderr, "SmoothView: DSCope U2P20 unavailable: %s\n", sourceError.c_str());
+        return 1;
+    }
+    initialCapture = source->acquire(&sourceError);
+    if (!initialCapture) {
+        std::fprintf(stderr, "SmoothView: DSCope initial capture failed: %s\n",
+                     sourceError.c_str());
+        return 1;
+    }
+    captureSource = source;
+    std::printf("Source: DSCope U2P20 | %llu Sa/s | %llu samples/ch | %d mV/div | offset %d\n",
+                static_cast<unsigned long long>(config.sampleRateHz),
+                static_cast<unsigned long long>(config.samplesPerChannel), config.vdivMv,
+                config.offset);
+    std::printf("Note: EEPROM front-end tables are used when available; automatic zero tuning is "
+                "not applied yet (voltage accuracy experimental).\n");
+#else
+    (void)options;
+    std::fprintf(stderr,
+                 "SmoothView: this build has no DSCope hardware capture source (libusb-1.0 was "
+                 "not found at configure time). Simulated demo waveforms are no longer included.\n");
+    return 1;
+#endif
 
     SDL_SetAppMetadata("SmoothView", kVersion, "dev.smoothview.app");
     if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -249,56 +288,20 @@ int main(int argc, char** argv) {
     }
 
     std::printf("SmoothView %s | renderer: %s\n", kVersion, backend->driverDetails().c_str());
+    std::fflush(stdout);
+    std::fflush(stderr);
+
+    if (!screenshotMode) {
+        SDL_ShowWindow(window);
+    }
 
     sv::AppOptions appOptions;
     appOptions.screenshotPath = options.screenshotPath;
     appOptions.screenshotFrames = options.screenshotFrames;
     appOptions.screenshotDelayMs = options.screenshotDelayMs;
     appOptions.startPaused = options.startPaused;
-
-    if (options.source == "dscope") {
-#ifdef SMOOTHVIEW_HAVE_LIBUSB
-        sv::DscopeConfig config;
-        config.bitstreamPath = options.bitstreamPath;
-        config.sampleRateHz = options.sampleRateHz;
-        config.samplesPerChannel = options.samplesPerChannel;
-        config.vdivMv = static_cast<uint16_t>(options.vdivMv);
-        config.offset = static_cast<uint16_t>(options.offset);
-        auto source = std::make_shared<sv::DscopeSource>(config);
-        std::string sourceError;
-        if (!source->open(&sourceError)) {
-            std::fprintf(stderr, "SmoothView: DSCope unavailable: %s\n", sourceError.c_str());
-            std::fprintf(stderr, "SmoothView: falling back to the demo source\n");
-        } else {
-            auto first = source->acquire(&sourceError);
-            if (!first) {
-                std::fprintf(stderr, "SmoothView: DSCope capture failed: %s\n",
-                             sourceError.c_str());
-                std::fprintf(stderr, "SmoothView: falling back to the demo source\n");
-            } else {
-                appOptions.captureSource = source;
-                appOptions.initialCapture = first;
-                std::printf("Source: DSCope U2P20 | %llu Sa/s | %llu samples/ch | %d mV/div | "
-                            "offset %d\n",
-                            static_cast<unsigned long long>(config.sampleRateHz),
-                            static_cast<unsigned long long>(config.samplesPerChannel),
-                            config.vdivMv, config.offset);
-                std::printf("Note: EEPROM front-end tables are used when available; automatic zero "
-                            "tuning is not applied yet (voltage accuracy experimental).\n");
-            }
-        }
-#else
-        std::fprintf(stderr,
-                     "SmoothView: built without libusb-1.0; --source dscope is unavailable, "
-                     "falling back to demo\n");
-#endif
-    }
-
-    std::fflush(stdout);
-    std::fflush(stderr);
-    if (!screenshotMode) {
-        SDL_ShowWindow(window);
-    }
+    appOptions.captureSource = captureSource;
+    appOptions.initialCapture = initialCapture;
 
     int exitCode = 0;
     try {
@@ -311,6 +314,8 @@ int main(int argc, char** argv) {
 
     appOptions.captureSource.reset();
     appOptions.initialCapture.reset();
+    captureSource.reset();
+    initialCapture.reset();
 
     if (exitCode == 0 && screenshotMode) {
         std::printf("Screenshot saved to %s\n", options.screenshotPath.c_str());

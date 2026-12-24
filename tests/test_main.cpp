@@ -6,7 +6,6 @@
 #include "smoothview/core/Types.hpp"
 #include "smoothview/hardware/DscopeProtocol.hpp"
 #include "smoothview/waveform/Waveform.hpp"
-#include "waveform/DemoSource.hpp"
 
 namespace {
 
@@ -46,29 +45,6 @@ void testViewportMapping() {
     CHECK_NEAR(view.voltageAtY(650.0, plot), -4.0, 1e-12);
     CHECK_NEAR(view.yForVoltage(0.0, plot), 350.0, 1e-9);
     CHECK_NEAR(view.xForTime(0.005, plot), 600.0, 1e-9);
-}
-
-void testDemoCapture() {
-    const auto frames = sv::demo::makeDemoFrames();
-    CHECK(frames.size() == static_cast<size_t>(sv::demo::kFrameCount));
-    CHECK(!frames.empty());
-    if (frames.empty()) {
-        return;
-    }
-    const auto& capture = *frames.front();
-    CHECK(capture.channels.size() == 4);
-    CHECK(capture.sampleCount() == sv::demo::kSampleCount);
-    CHECK_NEAR(capture.sampleRate, 25'000'000.0, 1e-6);
-    CHECK_NEAR(capture.duration(), 0.01, 1e-6);
-    for (const auto& channel : capture.channels) {
-        CHECK(channel.enabled);
-        CHECK(channel.samples.size() == sv::demo::kSampleCount);
-    }
-    if (capture.channels.size() == 4) {
-        CHECK(capture.channels[0].name == "CH1");
-        CHECK(capture.channels[0].samples[0] != capture.channels[1].samples[0] ||
-              capture.channels[0].samples[10] != capture.channels[1].samples[10]);
-    }
 }
 
 void testMeasurements() {
@@ -236,7 +212,6 @@ void testDscopeProtocol() {
 int main() {
     testGeometry();
     testViewportMapping();
-    testDemoCapture();
     testMeasurements();
     testTraceDecimation();
     testDscopeProtocol();

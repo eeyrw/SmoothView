@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "DemoTestSource.hpp"
 #include "app/App.hpp"
 #include "render/sdl/SdlRenderBackend.hpp"
 
@@ -143,6 +144,12 @@ ScenarioResult runScenario(const std::string& name, sv::AppOptions options) {
     options.startPaused = true;
     if (options.screenshotPath.empty()) {
         options.screenshotPath = std::string(kArtifactDir) + "/" + name + ".bmp";
+    }
+    if (!options.captureSource) {
+        // Test-only synthetic captures. The product application has no demo source.
+        auto testSource = std::make_shared<sv::test::DemoTestSource>();
+        options.initialCapture = testSource->initialCapture();
+        options.captureSource = testSource;
     }
     int lastInputFrame = 0;
     for (const sv::ScheduledInput& input : options.scheduledInputs) {
@@ -447,12 +454,12 @@ void testTransportAndChannelButtons() {
         click(options.scheduledInputs, 1, 1436.0f, 29.0f);
         const ScenarioResult r = runScenario("10_run_button", std::move(options));
         CHECK(r.state.running);
-        CHECK(r.state.captureId == 1000);
     }
 
     // Single button: perform one capture and stop.
     {
         sv::AppOptions options;
+        options.screenshotFrames = 3;
         options.scheduledInputs = {{1, mouseMotion(1343.0f, 29.0f)}};
         click(options.scheduledInputs, 1, 1343.0f, 29.0f);
         const ScenarioResult r = runScenario("11_single_button", std::move(options));

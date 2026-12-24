@@ -24,7 +24,7 @@ struct Channel {
 
 struct Capture {
     uint64_t id = 0;
-    std::string sourceName = "Demo";
+    std::string sourceName = "Capture";
     double sampleRate = 1.0;
     std::vector<Channel> channels;
 

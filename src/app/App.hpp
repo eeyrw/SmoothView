@@ -32,8 +32,8 @@ struct AppOptions {
     /// into SDL's queue right before polling on the given frame index.
     std::vector<ScheduledInput> scheduledInputs;
 
-    /// Optional external capture source (e.g. DSCope USB). When null, the
-    /// built-in demo signal generator is used.
+    /// Capture source (for example DSCope USB). A source is required: the
+    /// simulated demo generator has been removed from the application.
     std::shared_ptr<CaptureSource> captureSource;
     std::shared_ptr<Capture> initialCapture;
 };
@@ -175,14 +175,12 @@ private:
     const HitTarget* targetAt(Vec2 point) const;
     void activateTarget(const HitTarget& target);
     int hitTestChannel(Vec2 point) const;
-    void advanceDemoFrame();
     void startCaptureWorker();
     void stopCaptureWorker();
     void captureWorkerLoop();
     void requestHardwareCapture();
     bool pollCaptureResult(uint64_t nowNs);
     bool isCaptureBusy() const;
-    void swapCapture(const std::shared_ptr<Capture>& next, bool preserveDisplayState);
     void copyDisplayState(const Capture& from, Capture& to) const;
     Viewport defaultView() const;
     void fitX();
@@ -204,11 +202,9 @@ private:
     SDL_Window* window_ = nullptr;
     AppOptions options_;
 
-    std::vector<std::shared_ptr<Capture>> frames_;
     std::shared_ptr<Capture> capture_;
     std::shared_ptr<CaptureSource> captureSource_;
     std::string sourceError_;
-    size_t frameIndex_ = 0;
 
     // Asynchronous hardware capture. The worker thread is the only thread that
     // calls captureSource_->acquire() once the UI loop has started; results are

@@ -4,11 +4,11 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "app/Theme.hpp"
-#include "waveform/DemoSource.hpp"
 
 namespace sv {
 namespace {
@@ -196,29 +196,19 @@ Color alpha(Color c, float a) { return c.withAlpha(a); }
 App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
     : backend_(backend), window_(window), options_(std::move(options)) {
     captureSource_ = options_.captureSource;
-    if (captureSource_) {
-        if (options_.initialCapture) {
-            capture_ = options_.initialCapture;
-        }
-        if (!capture_) {
-            std::string error;
-            capture_ = captureSource_->acquire(&error);
-            if (!capture_) {
-                sourceError_ = error.empty() ? "capture source failed" : error;
-                captureSource_.reset();
-                SDL_Log("SmoothView: %s", sourceError_.c_str());
-            }
-        }
+    if (!captureSource_) {
+        throw std::runtime_error("SmoothView requires a capture source");
     }
+    capture_ = options_.initialCapture;
     if (!capture_) {
-        frames_ = demo::makeDemoFrames();
-        if (!frames_.empty()) {
-            capture_ = frames_[0];
+        std::string error;
+        capture_ = captureSource_->acquire(&error);
+        if (!capture_) {
+            throw std::runtime_error("Initial capture failed: " +
+                                     (error.empty() ? std::string("unknown error") : error));
         }
     }
-    if (captureSource_) {
-        startCaptureWorker();
-    }
+    startCaptureWorker();
     running_ = !options_.startPaused;
     selected_ = capture_ && !capture_->channels.empty() ? 0 : -1;
     view_ = defaultView();
@@ -279,7 +269,7 @@ int App::run() {
     const uint64_t started = SDL_GetTicksNS();
     startNs_ = started;
     previousFrameNs_ = started;
-    nextAcquireNs_ = started + (captureSource_ ? 700'000'000ULL : 900'000'000ULL);
+    nextAcquireNs_ = started + 700'000'000ULL;
     lastAcquireNs_ = started;
 
     const bool screenshotMode = !options_.screenshotPath.empty();
@@ -398,30 +388,19 @@ App::Layout App::computeLayout() const {
 // ---------------------------------------------------------------------------
 
 void App::update(uint64_t nowNs) {
-    if (captureSource_) {
-        pollCaptureResult(nowNs);
-        if (running_ && capture_) {
-            if (dragMode_ == DragMode::None && !mouseDown_) {
-                if (nowNs >= nextAcquireNs_ && !isCaptureBusy()) {
-                    requestHardwareCapture();
-                    nextAcquireNs_ = nowNs + 700'000'000ULL;
-                }
-            } else {
-                nextAcquireNs_ = nowNs + 220'000'000ULL;
-            }
-        } else if (singleShotPending_ && dragMode_ == DragMode::None && !mouseDown_) {
-            if (!isCaptureBusy()) {
-                requestHardwareCapture();
-            }
-        }
-    } else if (running_ && capture_) {
+    pollCaptureResult(nowNs);
+    if (running_ && capture_) {
         if (dragMode_ == DragMode::None && !mouseDown_) {
-            if (nowNs >= nextAcquireNs_) {
-                advanceDemoFrame();
-                nextAcquireNs_ = nowNs + 850'000'000ULL;
+            if (nowNs >= nextAcquireNs_ && !isCaptureBusy()) {
+                requestHardwareCapture();
+                nextAcquireNs_ = nowNs + 700'000'000ULL;
             }
         } else {
             nextAcquireNs_ = nowNs + 220'000'000ULL;
+        }
+    } else if (singleShotPending_ && dragMode_ == DragMode::None && !mouseDown_) {
+        if (!isCaptureBusy()) {
+            requestHardwareCapture();
         }
     }
     if (statsDirty_) {
@@ -1505,33 +1484,6 @@ void App::copyDisplayState(const Capture& from, Capture& to) const {
     }
 }
 
-void App::swapCapture(const std::shared_ptr<Capture>& next, bool preserveDisplayState) {
-    if (!next) {
-        return;
-    }
-    const bool sourceChanged = capture_ && next->sourceName != capture_->sourceName;
-    if (capture_ && preserveDisplayState) {
-        copyDisplayState(*capture_, *next);
-    }
-    capture_ = next;
-    if (sourceChanged) {
-        selected_ = capture_->channels.empty() ? -1 : 0;
-        view_ = defaultView();
-        hoveredChannel_ = -1;
-    }
-    statsDirty_ = true;
-}
-
-void App::advanceDemoFrame() {
-    if (frames_.size() <= 1) {
-        lastAcquireNs_ = SDL_GetTicksNS();
-        return;
-    }
-    frameIndex_ = (frameIndex_ + 1) % frames_.size();
-    swapCapture(frames_[frameIndex_], true);
-    lastAcquireNs_ = SDL_GetTicksNS();
-}
-
 void App::startCaptureWorker() {
     stopCaptureWorker();
     {
@@ -1681,7 +1633,7 @@ Viewport App::defaultView() const {
         const double pad = std::max(span * 0.10, 0.05);
         const double paddedSpan = span + 2.0 * pad;
         // Prefer a clean 8-division vertical scale when it does not leave
-        // excessive slack (for the demo this yields exactly 1.000 V/div).
+        // excessive slack (for example this yields exactly 1.000 V/div).
         const double snappedStep = niceCeil(paddedSpan / 8.0);
         const double snappedSpan = snappedStep * 8.0;
         const double downStep = niceFloor(paddedSpan / 8.0);
@@ -2099,7 +2051,7 @@ void App::activateTarget(const HitTarget& target) {
         const uint64_t now = SDL_GetTicksNS();
         if (running_) {
             singleShotPending_ = false;
-            nextAcquireNs_ = now + (captureSource_ ? 30'000'000ULL : 700'000'000ULL);
+            nextAcquireNs_ = now + 30'000'000ULL;
             lastAcquireNs_ = now;
         } else {
             singleShotPending_ = false;
@@ -2107,15 +2059,10 @@ void App::activateTarget(const HitTarget& target) {
         break;
     }
     case Action::SingleShot:
-        if (captureSource_) {
-            running_ = false;
-            singleShotPending_ = true;
-            if (!isCaptureBusy()) {
-                requestHardwareCapture();
-            }
-        } else {
-            advanceDemoFrame();
-            running_ = false;
+        running_ = false;
+        singleShotPending_ = true;
+        if (!isCaptureBusy()) {
+            requestHardwareCapture();
         }
         break;
     case Action::FitX:

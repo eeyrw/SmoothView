@@ -454,13 +454,13 @@ vlen != 0
 - VGA 信息地址：`(zero_big_addr << 8) + vga_addr`，`vga_addr = zero_addr + 30`；
 - 若读回的首字节地址字段不匹配，认为 EEPROM 无效并回退到默认表。
 
-SmoothView v0.2.0 的 `DscopeSource::open()` 已实现上述 EEPROM 只读加载：按用户选择的 `vdivMv` 取对应档位的 `preoff`、`vpos_trans` 与 `vgain` 下发 VDIV/OFFSET 命令；读取失败或值无效时回退到默认表。**不写 EEPROM/NVM**。
+SmoothView v0.3.0 的 `DscopeSource::open()` 已实现上述 EEPROM 只读加载：按用户选择的 `vdivMv` 取对应档位的 `preoff`、`vpos_trans` 与 `vgain` 下发 VDIV/OFFSET 命令；读取失败或值无效时回退到默认表。**不写 EEPROM/NVM**。
 
 尚未移植：参考代码 `dso_zero()` 自动零点/细增益校准状态机、`dsl_probe_cali_fgain()`、`AUTO_VGAIN` 的 `vpos_trans` 修正以及单通道 comb 补偿。由于这些校准未做，绝对电压精度仍属实验性质。
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.2.0）
+## 9. SmoothView 硬件后端现状（v0.3.0）
 
 已实现并接入 UI 的部分：
 
@@ -475,8 +475,8 @@ SmoothView v0.2.0 的 `DscopeSource::open()` 已实现上述 EEPROM 只读加载
    - 采集结果由工作线程写回，UI 线程在帧边界取用；若结果到达时正在拖拽/按键，会等手势结束后再应用，避免拖拽目标突然跳变；
    - 新采集帧保留用户拖动过的通道显示偏置与显隐状态；采集失败时保留最后一帧，顶部状态显示 `HW ERROR`，状态栏显示错误并停止自动采集。
 3. `main.cpp` CLI：
-   - `--source demo|dscope`、`--bitstream PATH`、`--rate HZ`、`--samples N`、`--vdiv MV`、`--offset N`；
-   - 打开或首帧采集失败时打印原因并回退 Demo 源。
+   - 唯一采集源为真实硬件：`--source dscope`（默认）；`--bitstream PATH`、`--rate HZ`、`--samples N`、`--vdiv MV`、`--offset N`；
+   - 在创建窗口前打开设备并完成首帧采集；失败时打印原因并直接退出，**不回退模拟信号**。
 4. `tools/dscope_probe.cpp` 保留为独立的协议验证工具（默认表 / 原始值诊断，不依赖 UI）。
 
 后续工作：
