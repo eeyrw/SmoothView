@@ -170,6 +170,9 @@ public:
 
 ScenarioResult runScenario(const std::string& name, sv::AppOptions options) {
     options.startPaused = true;
+    // Only paced scenarios exercise the wall-clock debounced auto timebase.
+    // This keeps view-only scenarios deterministic on slow debug/sanitizer runs.
+    options.autoTimebase = options.screenshotDelayMs > 0;
     if (options.screenshotPath.empty()) {
         options.screenshotPath = std::string(kArtifactDir) + "/" + name + ".bmp";
     }
@@ -820,6 +823,27 @@ void testFeatureControlsAndFft() {
         CHECK(r.state.fftSize == 8192u);
         CHECK(r.state.spectrumValid);
         CHECK_NEAR(r.state.peakFrequency, 2000.0, 40.0);
+    }
+
+    // Single-channel CH1: the coupling chip must toggle hardware channel 1,
+    // not capture channel index 0 (which is CH1 in single-channel mode).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.captureRequest.channelMask = 0x02;
+        options.initialCapture = fake->makeCaptureWith(1'000'000, 8192, 0x02);
+        options.screenshotFrames = 3;
+        click(options.scheduledInputs, 1, 275.0f, 159.0f); // coupling chip
+        const ScenarioResult r = runScenario("29_single_ch1_coupling", std::move(options));
+        CHECK(r.state.request.channelMask == 0x02u);
+        CHECK(!r.state.request.channels[0].acCoupling);
+        CHECK(r.state.request.channels[1].acCoupling);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channelMask == 0x02u);
+        CHECK(!applied.channels[0].acCoupling);
+        CHECK(applied.channels[1].acCoupling);
+        CHECK(r.state.channelNames.size() == 1 && r.state.channelNames[0] == "CH1");
     }
 }
 

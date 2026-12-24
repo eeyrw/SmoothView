@@ -231,7 +231,24 @@ void summarizeSpectrum(SpectrumResult& result) {
     }
     std::sort(peaks.begin(), peaks.end(),
               [](const SpectrumPeak& a, const SpectrumPeak& b) { return a.dbv > b.dbv; });
-    result.peaks = std::move(peaks);
+    // Suppress sidelobe maxima next to a stronger peak (window main-lobe width).
+    const double minSeparation =
+        result.resolutionHz * (result.window == SpectrumWindow::Rectangular ? 2.0 : 3.0);
+    std::vector<SpectrumPeak> filtered;
+    filtered.reserve(peaks.size());
+    for (const SpectrumPeak& candidate : peaks) {
+        bool tooClose = false;
+        for (const SpectrumPeak& kept : filtered) {
+            if (std::fabs(candidate.frequencyHz - kept.frequencyHz) < minSeparation) {
+                tooClose = true;
+                break;
+            }
+        }
+        if (!tooClose) {
+            filtered.push_back(candidate);
+        }
+    }
+    result.peaks = std::move(filtered);
 }
 
 bool averageSpectrum(SpectrumResult& accumulated, const SpectrumResult& fresh,

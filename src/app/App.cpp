@@ -508,7 +508,7 @@ App::Layout App::computeLayout() const {
     layout.mathRow = {layout.sidebar.x + 18.0f, afterChannels, layout.sidebar.w - 36.0f,
                       layout.compactChannels ? 34.0f : 40.0f};
     layout.triggerPanel = {layout.sidebar.x + 16.0f, layout.mathRow.bottom() + 2.0f,
-                           layout.sidebar.w - 32.0f, layout.compactChannels ? 104.0f : 116.0f};
+                           layout.sidebar.w - 32.0f, 116.0f};
     const float metricsTop = layout.triggerPanel.bottom() + 28.0f;
     layout.metricsCard = {layout.sidebar.x + 16.0f, metricsTop, layout.sidebar.w - 32.0f,
                           layout.metricsCardH};
@@ -1011,12 +1011,17 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
              mono(10.6f, enabled ? theme::textSecondary : theme::textFaint, FontWeight::Medium,
                   HAlign::Left, VAlign::Middle));
 
-    if (index < 2 && channel.name != "MATH") {
+    const int hardwareChannel = channel.name == "CH0" ? 0
+                                : (channel.name == "CH1" ? 1 : -1);
+    if (hardwareChannel >= 0) {
         // Hardware coupling selector: DC / AC. Dragging the channel row still
-        // changes display offset; the chip is a separate hit target.
-        const bool ac = request_.channels[index].acCoupling;
+        // changes display offset; the chip is a separate hit target. Map by
+        // channel name so single-channel CH1 (capture channel index 0) still
+        // toggles hardware channel 1.
+        const bool ac = request_.channels[hardwareChannel].acCoupling;
         const Rect chip{row.right() - 16.0f - 34.0f, bottomCy - 10.0f, 34.0f, 20.0f};
-        drawChoiceChip(chip, ac ? "AC" : "DC", ac, Action::ToggleCoupling, index, channel.color);
+        drawChoiceChip(chip, ac ? "AC" : "DC", ac, Action::ToggleCoupling, hardwareChannel,
+                       channel.color);
     } else if (!compact) {
         if (selected) {
             drawCaps("DRAG TRACE", row.right() - 16.0f, bottomCy, 7.8f,
@@ -2296,7 +2301,15 @@ void App::captureWorkerLoop() {
         std::string error;
         std::shared_ptr<Capture> result;
         if (captureSource_) {
-            result = captureSource_->acquire(requestCopy, &error);
+            try {
+                result = captureSource_->acquire(requestCopy, &error);
+            } catch (const std::exception& ex) {
+                result.reset();
+                error = std::string("capture source exception: ") + ex.what();
+            } catch (...) {
+                result.reset();
+                error = "capture source exception";
+            }
         } else {
             error = "capture source is not available";
         }
@@ -2663,7 +2676,8 @@ Viewport App::defaultView() const {
 }
 
 void App::scheduleAutoTimebase() {
-    if (!capture_ || !captureSource_ || plotMode_ != PlotMode::Time) {
+    if (!options_.autoTimebase || !capture_ || !captureSource_ ||
+        plotMode_ != PlotMode::Time) {
         return;
     }
     autoTimebasePending_ = true;
@@ -2681,6 +2695,16 @@ void App::setCaptureMode(uint8_t mask) {
         return;
     }
     request_.channelMask = mask;
+    if (capture_) {
+        const char* wanted = mask == 0x01 ? "CH0" : (mask == 0x02 ? "CH1" : nullptr);
+        if (wanted) {
+            for (Channel& channel : capture_->channels) {
+                if (channel.name == wanted) {
+                    channel.enabled = true;
+                }
+            }
+        }
+    }
     // Selecting single-channel mode doubles the available 2 Mpts record memory
     // and allows up to 200 MSa/s; dual mode returns to 1 Mpts/ch and 100 MSa/s.
     const double span = std::max(view_.spanX(), 1e-9);
@@ -3613,8 +3637,12 @@ void App::handleMouseUp(const SDL_MouseButtonEvent& event) {
         statsDirty_ = true;
         spectrumDirty_ = true;
     }
-    if ((dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition) &&
-        dragMoved_) {
+    if (dragMode_ == DragMode::TriggerLevel &&
+        std::abs(request_.trigger.levelVolts - dragStartTriggerLevel_) > 1e-12) {
+        configChangedByDrag = true;
+    }
+    if (dragMode_ == DragMode::TriggerPosition &&
+        request_.trigger.positionPercent != dragStartTriggerPosition_) {
         configChangedByDrag = true;
     }
     activeAction_ = Action::None;

@@ -2,7 +2,7 @@
 
 新一代示波器波形显示 UI：基于 **SDL3** 的显卡加速渲染，抛弃传统旋钮面板思维，直接用鼠标在波形画布上缩放、平移、选中并拖拽通道。**只显示真实 DSCope U2P20 采集数据，不包含模拟信号源。**
 
-当前版本：**v0.5.1**（单通道 2 Mpts/200 MSa/s、更高刷新率采集、FFTW3 加速 FFT、频谱显示增强、更大字号 UI）。
+当前版本：**v0.5.2**（单通道 2 Mpts/200 MSa/s、更高刷新率采集、FFTW3 加速 FFT、频谱显示增强、更大字号 UI）。
 
 ![SmoothView 真实硬件采集](docs/images/smoothview-dscope.png)
 
@@ -231,7 +231,7 @@ ctest --test-dir build --output-on-failure
    - 使用 SDL 官方无头测试思路：`dummy` 视频驱动 + 隐藏窗口 + 软件渲染器（测试环境专用）。
    - 在帧边界通过 `SDL_PushEvent` 注入鼠标/滚轮/键盘事件，走与真实运行相同的 `SDL_PollEvent → handleEvent` 路径；修饰键状态由 `KEY_DOWN/KEY_UP` 自行维护，不依赖 `SDL_GetModState()`。
    - 测试专用合成源 `tests/DemoTestSource.*` 与 `FakeExternalSource` **只编译进测试可执行文件**，不进入 `SmoothView` 产品；所有交互都经过真实的外部 `CaptureSource` 注入与后台采集线程路径。
-   - 29 个编号场景（`build/ui_test_artifacts/00…28`）：拖拽通道（拖动中/释放后）、X/Y/双轴缩放锚点、画布平移与复位、概览拖动与边缘缩放、Run/Single 按钮、通道显隐/选中、Esc、FIT Y、悬停命中、外部采集源 Single/Run 后台采集，以及数学通道、耦合与触发控件、触发电平/位置拖拽、触发电平步进按钮、FFT 频谱与频率缩放、硬件 AUTO 量程、缩放后的智能时基重采（1 MSa/s → 100 MSa/s）、单通道 200 MSa/s/2 Mpts 模式切换、连续背靠背采集刷新、FFT 窗函数/平均选项。
+   - 30 个编号场景（`build/ui_test_artifacts/00…29`）：拖拽通道（拖动中/释放后）、X/Y/双轴缩放锚点、画布平移与复位、概览拖动与边缘缩放、Run/Single 按钮、通道显隐/选中、Esc、FIT Y、悬停命中、外部采集源 Single/Run 后台采集，以及数学通道、耦合与触发控件、触发电平/位置拖拽、触发电平步进按钮、FFT 频谱与频率缩放、硬件 AUTO 量程、缩放后的智能时基重采（1 MSa/s → 100 MSa/s）、单通道 200 MSa/s/2 Mpts 模式切换、单通道 CH1 耦合芯片、连续背靠背采集刷新、FFT 窗函数/平均选项。
 
 ## DSCope U2P20 实机状态
 

@@ -63,7 +63,7 @@ uint64_t makeCouplingCommand(int channel, bool acCoupling, bool singleChannel,
     return base + (static_cast<uint64_t>(channel) << 7) + (acCoupling ? 0ULL : 0x100ULL);
 }
 
-double combCompensateForOffset(uint16_t offset, uint8_t combComp, int enabledChannels) {
+double combCompensateForOffset(uint16_t offset, int8_t combComp, int enabledChannels) {
     if (combComp == 0 || enabledChannels != 1) {
         return 0.0;
     }

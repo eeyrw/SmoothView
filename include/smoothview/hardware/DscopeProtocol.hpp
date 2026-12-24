@@ -210,7 +210,7 @@ uint64_t makeCouplingCommand(int channel, bool acCoupling, bool singleChannel = 
                              bool activeChannel0 = true);
 
 /// Offset compensation used by the single-channel combined path.
-double combCompensateForOffset(uint16_t offset, uint8_t combComp, int enabledChannels);
+double combCompensateForOffset(uint16_t offset, int8_t combComp, int enabledChannels);
 
 /// Trigger value code for a voltage level relative to the configured zero code.
 uint8_t triggerCodeForVoltage(double levelVolts, uint16_t vdivMv,

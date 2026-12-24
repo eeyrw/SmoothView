@@ -37,7 +37,7 @@ struct FrontendConfig {
     uint16_t preoff = kDefaultPreoff;
     uint16_t vposTrans = kDefaultVposTrans;
     uint32_t vgain = 0;
-    uint8_t combComp = 22;
+    int8_t combComp = 22;
     bool fromEeprom = false;
 };
 
@@ -325,7 +325,7 @@ struct DscopeSource::Impl {
             if (vposTrans == 0) {
                 continue;
             }
-            const uint8_t combComp = zeroInfo[21];
+            const int8_t combComp = static_cast<int8_t>(zeroInfo[21]);
             ChannelCalibration& cal = calibration[static_cast<size_t>(ch)];
             cal.combDiffTop = static_cast<int8_t>(zeroInfo[17]);
             cal.combDiffBottom = static_cast<int8_t>(zeroInfo[18]);
@@ -521,7 +521,7 @@ struct DscopeSource::Impl {
             }
             uint64_t vgain = fe.vgain;
             if (single && fe.combComp != 0) {
-                vgain += static_cast<uint64_t>(fe.combComp) << 8;
+                vgain += static_cast<uint64_t>(static_cast<uint8_t>(fe.combComp)) << 8;
             }
             const double comb =
                 combCompensateForOffset(currentOffset[ch], fe.combComp, enabledChannels);
@@ -636,7 +636,7 @@ struct DscopeSource::Impl {
             const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
             uint64_t vgain = fe.vgain;
             if (single && fe.combComp != 0) {
-                vgain += static_cast<uint64_t>(fe.combComp) << 8;
+                vgain += static_cast<uint64_t>(static_cast<uint8_t>(fe.combComp)) << 8;
             }
             const double comb =
                 combCompensateForOffset(currentOffset[ch], fe.combComp, enabledChannels);

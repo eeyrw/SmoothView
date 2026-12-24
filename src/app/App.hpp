@@ -27,6 +27,10 @@ struct AppOptions {
     int screenshotFrames = 0;
     int screenshotDelayMs = 0; // >0 keeps pacing the loop so live capture can be tested
     bool startPaused = false;
+    /// Enables the debounced zoom-to-hardware timebase. Tests that only check
+    /// view transforms can disable it so slow debug/sanitizer renders do not
+    /// trigger an asynchronous recapture mid-scenario.
+    bool autoTimebase = true;
 
     /// Deterministic input injection for automated UI tests. Events are pushed
     /// into SDL's queue right before polling on the given frame index.

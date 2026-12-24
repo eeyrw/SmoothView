@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.5.1
+    VERSION 0.5.2
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 
@@ -37,10 +37,10 @@ endfunction()
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(SDL3_ttf CONFIG REQUIRED)
+find_package(PkgConfig QUIET)
 
 set(SMOOTHVIEW_LIBUSB_FOUND OFF)
 if(SMOOTHVIEW_ENABLE_HARDWARE_SOURCE OR SMOOTHVIEW_BUILD_HARDWARE_PROBE)
-    find_package(PkgConfig QUIET)
     if(PkgConfig_FOUND)
         pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
         if(LIBUSB_FOUND)
