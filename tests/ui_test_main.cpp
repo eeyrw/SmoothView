@@ -368,7 +368,7 @@ void testPanAndReset() {
     const float dy = 25.0f;
 
     const double expectedShiftX = -static_cast<double>(dx) * baseView.spanX() / plot.w;
-    const double expectedShiftY = -static_cast<double>(dy) * baseView.spanY() / plot.h;
+    const double expectedShiftY = static_cast<double>(dy) * baseView.spanY() / plot.h;
 
     {
         sv::AppOptions options;

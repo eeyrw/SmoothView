@@ -3715,8 +3715,8 @@ void App::handleMouseMotion(const SDL_MouseMotionEvent& event) {
             const double unitsY = dragStartView_.spanY() / std::max(1.0f, layout.plot.h);
             fftView_.xMin -= static_cast<double>(dx) * unitsX;
             fftView_.xMax -= static_cast<double>(dx) * unitsX;
-            fftView_.yMin -= static_cast<double>(dy) * unitsY;
-            fftView_.yMax -= static_cast<double>(dy) * unitsY;
+            fftView_.yMin += static_cast<double>(dy) * unitsY;
+            fftView_.yMax += static_cast<double>(dy) * unitsY;
             clampFftView();
             fftAutoView_ = false;
         } else {
@@ -3725,8 +3725,11 @@ void App::handleMouseMotion(const SDL_MouseMotionEvent& event) {
             view_ = dragStartView_;
             view_.xMin -= static_cast<double>(dx) * unitsX;
             view_.xMax -= static_cast<double>(dx) * unitsX;
-            view_.yMin -= static_cast<double>(dy) * unitsY;
-            view_.yMax -= static_cast<double>(dy) * unitsY;
+            // Positive dy means the pointer moved downwards: shift the visible
+            // voltage range upward so the waveform follows the pointer, matching
+            // the horizontal pan and trace-drag behaviour.
+            view_.yMin += static_cast<double>(dy) * unitsY;
+            view_.yMax += static_cast<double>(dy) * unitsY;
             clampView();
             statsDirty_ = true;
         }
