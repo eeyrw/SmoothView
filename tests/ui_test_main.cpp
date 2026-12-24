@@ -1,0 +1,525 @@
+// Automated interaction tests for SmoothView.
+//
+// SDL's official test suites run headless with the dummy video driver and
+// inject synthetic input through SDL_PushEvent(). We follow the same approach:
+// no real window is ever shown, input is consumed from the event queue, and
+// modifier state is derived from key events (not SDL_GetModState()).
+
+#include <SDL3/SDL.h>
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "app/App.hpp"
+#include "render/sdl/SdlRenderBackend.hpp"
+
+namespace {
+
+constexpr int kWidth = 1500;
+constexpr int kHeight = 940;
+constexpr const char* kArtifactDir = "ui_test_artifacts";
+
+int g_failures = 0;
+
+void check(bool condition, const char* expression, const char* file, int line) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", file, line, expression);
+        ++g_failures;
+    }
+}
+
+void checkNear(double actual, double expected, double tolerance, const char* expression,
+               const char* file, int line) {
+    if (!(std::abs(actual - expected) <= tolerance)) {
+        std::fprintf(stderr, "FAIL %s:%d: %s (actual %.12g, expected %.12g, tol %.3g)\n", file,
+                     line, expression, actual, expected, tolerance);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) check((expr), #expr, __FILE__, __LINE__)
+#define CHECK_NEAR(actual, expected, tolerance) \
+    checkNear((actual), (expected), (tolerance), #actual, __FILE__, __LINE__)
+
+SDL_Event mouseMotion(float x, float y) {
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_MOTION;
+    event.motion.x = x;
+    event.motion.y = y;
+    return event;
+}
+
+SDL_Event mouseButton(bool down, float x, float y, Uint8 clicks = 1) {
+    SDL_Event event{};
+    event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    event.button.button = SDL_BUTTON_LEFT;
+    event.button.down = down;
+    event.button.clicks = clicks;
+    event.button.x = x;
+    event.button.y = y;
+    return event;
+}
+
+SDL_Event mouseWheel(float x, float y, float wheelY) {
+    SDL_Event event{};
+    event.type = SDL_EVENT_MOUSE_WHEEL;
+    event.wheel.x = 0.0f;
+    event.wheel.y = wheelY;
+    event.wheel.integer_x = 0;
+    event.wheel.integer_y = static_cast<Sint32>(wheelY);
+    event.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+    event.wheel.mouse_x = x;
+    event.wheel.mouse_y = y;
+    return event;
+}
+
+SDL_Event keyEvent(SDL_Keycode key, bool down) {
+    SDL_Event event{};
+    event.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    event.key.key = key;
+    event.key.down = down;
+    event.key.repeat = false;
+    return event;
+}
+
+void click(std::vector<sv::ScheduledInput>& inputs, int frame, float x, float y) {
+    inputs.push_back({frame, mouseMotion(x, y)});
+    inputs.push_back({frame, mouseButton(true, x, y)});
+    inputs.push_back({frame, mouseButton(false, x, y)});
+}
+
+struct ScenarioResult {
+    sv::AppDebugState state;
+    std::string backendName;
+};
+
+ScenarioResult runScenario(const std::string& name, sv::AppOptions options) {
+    options.startPaused = true;
+    if (options.screenshotPath.empty()) {
+        options.screenshotPath = std::string(kArtifactDir) + "/" + name + ".bmp";
+    }
+    int lastInputFrame = 0;
+    for (const sv::ScheduledInput& input : options.scheduledInputs) {
+        lastInputFrame = std::max(lastInputFrame, input.frame);
+    }
+    // Always draw at least one frame after the last scheduled input.
+    options.screenshotFrames = std::max(options.screenshotFrames, lastInputFrame + 1);
+
+    SDL_Window* window = SDL_CreateWindow("SmoothView UI Test", kWidth, kHeight,
+                                          SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
+    if (!window) {
+        std::fprintf(stderr, "FAIL: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        ++g_failures;
+        return {};
+    }
+
+    std::string error;
+    auto backend = sv::SdlRenderBackend::create(window, true, &error);
+    if (!backend) {
+        std::fprintf(stderr, "FAIL: renderer creation failed: %s\n", error.c_str());
+        SDL_DestroyWindow(window);
+        ++g_failures;
+        return {};
+    }
+
+    ScenarioResult result;
+    result.backendName = backend->name();
+    try {
+        sv::App app(*backend, window, std::move(options));
+        const int rc = app.run();
+        CHECK(rc == 0);
+        result.state = app.debugState();
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "FAIL: scenario %s threw: %s\n", name.c_str(), ex.what());
+        ++g_failures;
+    }
+
+    backend.reset();
+    SDL_DestroyWindow(window);
+    return result;
+}
+
+void testBaseline() {
+    const ScenarioResult r = runScenario("00_baseline", {});
+    const sv::AppDebugState& s = r.state;
+    CHECK(!s.running);
+    CHECK(s.selected == 0);
+    CHECK(s.channelOffsets.size() == 4);
+    CHECK(s.plot.x == 328.0f);
+    CHECK(s.plot.y == 118.0f);
+    CHECK(s.plot.w == 1078.0f);
+    CHECK(s.plot.h == 668.0f);
+    CHECK_NEAR(s.view.xMin, 0.0, 1e-12);
+    CHECK_NEAR(s.view.xMax, 0.01, 1e-9);
+    CHECK_NEAR(s.view.spanY(), 8.0, 1e-9);
+    CHECK_NEAR(s.view.yMin, -3.9782, 0.02);
+    CHECK_NEAR(s.view.yMax, 4.0218, 0.02);
+    CHECK(s.captureId == 1000);
+    std::printf("UI test renderer: %s\n", r.backendName.c_str());
+}
+
+void testDragChannel() {
+    // Layout/state used to choose a point on CH4's flat baseline in a burst gap.
+    const ScenarioResult baseline = runScenario("tmp_baseline", {});
+    const sv::Rect plot = baseline.state.plot;
+    const sv::Viewport view = baseline.state.view;
+    const float startX = plot.x + 220.0f; // t ~= 2.04 ms, inside a CH4 burst gap
+    const float startY = static_cast<float>(view.yForVoltage(-2.82, plot));
+    const float dragPixels = 80.0f;
+    const float endY = startY - dragPixels;
+    const double expectedOffset = -2.82 + static_cast<double>(dragPixels) * view.spanY() / plot.h;
+
+    // Mid-drag: mouse is still held, capture overlay and active drag state.
+    {
+        sv::AppOptions options;
+        options.screenshotFrames = 1;
+        options.scheduledInputs = {
+            {1, mouseMotion(startX, startY)},
+            {1, mouseButton(true, startX, startY)},
+            {1, mouseMotion(startX, startY - 35.0f)},
+            {1, mouseMotion(startX, endY)},
+        };
+        const ScenarioResult r = runScenario("01_drag_channel_mid", std::move(options));
+        CHECK(r.state.dragging);
+        CHECK(r.state.selected == 3);
+        CHECK(r.state.channelOffsets.size() == 4);
+        CHECK_NEAR(r.state.channelOffsets[3], expectedOffset, 0.01);
+        CHECK_NEAR(r.state.channelOffsets[0], 2.82, 1e-9);
+    }
+
+    // Complete drag: release on the next frame, offset must stay put.
+    {
+        sv::AppOptions options;
+        options.screenshotFrames = 2;
+        options.scheduledInputs = {
+            {1, mouseMotion(startX, startY)},
+            {1, mouseButton(true, startX, startY)},
+            {1, mouseMotion(startX, startY - 35.0f)},
+            {1, mouseMotion(startX, endY)},
+            {2, mouseButton(false, startX, endY)},
+        };
+        const ScenarioResult r = runScenario("02_drag_channel_released", std::move(options));
+        CHECK(!r.state.dragging);
+        CHECK(r.state.selected == 3);
+        CHECK_NEAR(r.state.channelOffsets[3], expectedOffset, 0.01);
+        CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
+    }
+}
+
+void testWheelZoomX() {
+    const ScenarioResult baseline = runScenario("tmp_baseline", {});
+    const sv::Rect plot = baseline.state.plot;
+    const sv::Viewport baseView = baseline.state.view;
+    const float ax = plot.x + plot.w * 0.55f;
+    const float ay = plot.y + plot.h * 0.40f;
+    const double anchorTime = baseView.timeAtX(ax, plot);
+    const double expectedSpan = baseView.spanX() * std::pow(0.86, 4.0);
+    const double expectedXMin = anchorTime - (anchorTime - baseView.xMin) * (expectedSpan / baseView.spanX());
+
+    sv::AppOptions options;
+    options.scheduledInputs = {{1, mouseMotion(ax, ay)}};
+    for (int i = 0; i < 4; ++i) {
+        options.scheduledInputs.push_back({1, mouseWheel(ax, ay, 1.0f)});
+    }
+    const ScenarioResult r = runScenario("03_zoom_x", std::move(options));
+    CHECK_NEAR(r.state.view.spanX(), expectedSpan, 1e-9);
+    CHECK_NEAR(r.state.view.xMin, expectedXMin, 1e-9);
+    CHECK_NEAR(r.state.view.timeAtX(ax, plot), anchorTime, 1e-9);
+    CHECK_NEAR(r.state.view.spanY(), baseView.spanY(), 1e-9);
+    CHECK(!r.state.shiftDown);
+    CHECK(!r.state.ctrlDown);
+}
+
+void testWheelZoomYWithShift() {
+    const ScenarioResult baseline = runScenario("tmp_baseline", {});
+    const sv::Rect plot = baseline.state.plot;
+    const sv::Viewport baseView = baseline.state.view;
+    const float ax = plot.x + plot.w * 0.50f;
+    const float ay = plot.y + plot.h * 0.40f;
+    const double anchorVoltage = baseView.voltageAtY(ay, plot);
+    const double expectedSpanY = baseView.spanY() * std::pow(0.86, 2.0);
+
+    sv::AppOptions options;
+    options.scheduledInputs = {
+        {1, mouseMotion(ax, ay)},
+        {1, keyEvent(SDLK_LSHIFT, true)},
+        {1, mouseWheel(ax, ay, 1.0f)},
+        {1, mouseWheel(ax, ay, 1.0f)},
+        {1, keyEvent(SDLK_LSHIFT, false)},
+    };
+    const ScenarioResult r = runScenario("04_zoom_y_shift", std::move(options));
+    CHECK_NEAR(r.state.view.spanX(), baseView.spanX(), 1e-9);
+    CHECK_NEAR(r.state.view.spanY(), expectedSpanY, 1e-9);
+    CHECK_NEAR(r.state.view.voltageAtY(ay, plot), anchorVoltage, 1e-9);
+    CHECK(!r.state.shiftDown);
+}
+
+void testWheelZoomBothWithCtrl() {
+    const ScenarioResult baseline = runScenario("tmp_baseline", {});
+    const sv::Rect plot = baseline.state.plot;
+    const sv::Viewport baseView = baseline.state.view;
+    const float ax = plot.x + plot.w * 0.45f;
+    const float ay = plot.y + plot.h * 0.60f;
+
+    sv::AppOptions options;
+    options.scheduledInputs = {
+        {1, mouseMotion(ax, ay)},
+        {1, keyEvent(SDLK_LCTRL, true)},
+        {1, mouseWheel(ax, ay, -1.0f)},
+        {1, keyEvent(SDLK_LCTRL, false)},
+    };
+    const ScenarioResult r = runScenario("05_zoom_both_ctrl", std::move(options));
+    CHECK_NEAR(r.state.view.spanX(), baseView.spanX() / 0.86, 1e-9);
+    CHECK_NEAR(r.state.view.spanY(), baseView.spanY() / 0.86, 1e-9);
+    CHECK(!r.state.ctrlDown);
+}
+
+void testPanAndReset() {
+    const ScenarioResult baseline = runScenario("tmp_baseline", {});
+    const sv::Rect plot = baseline.state.plot;
+    const sv::Viewport baseView = baseline.state.view;
+    const float startX = plot.x + 120.0f;
+    const float startY = plot.y + 8.0f; // empty space above all traces
+    const float dx = -90.0f;
+    const float dy = 25.0f;
+
+    const double expectedShiftX = -static_cast<double>(dx) * baseView.spanX() / plot.w;
+    const double expectedShiftY = -static_cast<double>(dy) * baseView.spanY() / plot.h;
+
+    {
+        sv::AppOptions options;
+        options.screenshotFrames = 2;
+        options.scheduledInputs = {
+            {1, mouseMotion(startX, startY)},
+            {1, mouseButton(true, startX, startY)},
+            {1, mouseMotion(startX + dx * 0.5f, startY + dy * 0.5f)},
+            {1, mouseMotion(startX + dx, startY + dy)},
+            {2, mouseButton(false, startX + dx, startY + dy)},
+        };
+        const ScenarioResult r = runScenario("06_pan_canvas", std::move(options));
+        CHECK_NEAR(r.state.view.xMin, baseView.xMin + expectedShiftX, 1e-9);
+        CHECK_NEAR(r.state.view.spanX(), baseView.spanX(), 1e-9);
+        CHECK_NEAR(r.state.view.yMin, baseView.yMin + expectedShiftY, 1e-9);
+        CHECK_NEAR(r.state.view.spanY(), baseView.spanY(), 1e-9);
+        CHECK(r.state.selected == 0);
+    }
+
+    // Zoom, then press R: every view parameter returns to the baseline.
+    {
+        sv::AppOptions options;
+        options.screenshotFrames = 2;
+        const float ax = plot.x + plot.w * 0.6f;
+        const float ay = plot.y + plot.h * 0.45f;
+        options.scheduledInputs = {
+            {1, mouseMotion(ax, ay)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, keyEvent(SDLK_LSHIFT, true)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, keyEvent(SDLK_LSHIFT, false)},
+            {2, keyEvent('r', true)},
+            {2, keyEvent('r', false)},
+        };
+        const ScenarioResult r = runScenario("07_reset_key", std::move(options));
+        CHECK_NEAR(r.state.view.xMin, baseView.xMin, 1e-9);
+        CHECK_NEAR(r.state.view.xMax, baseView.xMax, 1e-9);
+        CHECK_NEAR(r.state.view.yMin, baseView.yMin, 1e-9);
+        CHECK_NEAR(r.state.view.yMax, baseView.yMax, 1e-9);
+    }
+}
+
+void testOverviewDragAndResize() {
+    const ScenarioResult baseline = runScenario("tmp_baseline", {});
+    const sv::Rect plot = baseline.state.plot;
+    const sv::Viewport baseView = baseline.state.view;
+    const double duration = baseView.spanX();
+    const float zoomAx = plot.x + plot.w * 0.55f;
+    const float zoomAy = plot.y + plot.h * 0.40f;
+    const float overviewY = plot.bottom() + 44.0f + 25.0f;
+    const double factor = std::pow(0.86, 4.0);
+    const double zoomSpan = duration * factor;
+    const double anchorTime = baseView.timeAtX(zoomAx, plot);
+    const double zoomXMin = anchorTime - (anchorTime - baseView.xMin) * factor;
+    const double zoomXMax = zoomXMin + zoomSpan;
+    const float viewportLeft =
+        plot.x + static_cast<float>(zoomXMin / duration) * plot.w;
+    const float viewportCenter =
+        plot.x + static_cast<float>((zoomXMin + zoomXMax) * 0.5 / duration) * plot.w;
+
+    // Drag the overview window 100 px to the right: the view pans left in time.
+    {
+        sv::AppOptions options;
+        options.screenshotFrames = 3;
+        options.scheduledInputs = {
+            {1, mouseMotion(zoomAx, zoomAy)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, mouseMotion(viewportCenter, overviewY)},
+            {2, mouseButton(true, viewportCenter, overviewY)},
+            {2, mouseMotion(viewportCenter + 50.0f, overviewY)},
+            {2, mouseMotion(viewportCenter + 100.0f, overviewY)},
+            {3, mouseButton(false, viewportCenter + 100.0f, overviewY)},
+        };
+        const ScenarioResult r = runScenario("08_overview_drag", std::move(options));
+        const double expectedShift = 100.0 / plot.w * duration;
+        CHECK_NEAR(std::abs(r.state.view.spanX()), zoomSpan, 1e-9);
+        CHECK_NEAR(r.state.view.xMin, zoomXMin - expectedShift, 1e-9);
+        CHECK_NEAR(r.state.view.xMax, zoomXMax - expectedShift, 1e-9);
+        CHECK_NEAR(r.state.view.spanY(), baseView.spanY(), 1e-9);
+    }
+
+    // Drag the left handle 60 px left: only xMin changes.
+    {
+        sv::AppOptions options;
+        options.screenshotFrames = 3;
+        options.scheduledInputs = {
+            {1, mouseMotion(zoomAx, zoomAy)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {1, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, mouseMotion(viewportLeft, overviewY)},
+            {2, mouseButton(true, viewportLeft, overviewY)},
+            {2, mouseMotion(viewportLeft - 30.0f, overviewY)},
+            {2, mouseMotion(viewportLeft - 60.0f, overviewY)},
+            {3, mouseButton(false, viewportLeft - 60.0f, overviewY)},
+        };
+        const ScenarioResult r = runScenario("09_overview_resize", std::move(options));
+        const double expectedShift = 60.0 / plot.w * duration;
+        CHECK_NEAR(r.state.view.xMin, zoomXMin - expectedShift, 1e-9);
+        CHECK_NEAR(r.state.view.xMax, zoomXMax, 1e-9);
+    }
+}
+
+void testTransportAndChannelButtons() {
+    // Run button
+    {
+        sv::AppOptions options;
+        options.scheduledInputs = {{1, mouseMotion(1436.0f, 29.0f)}};
+        click(options.scheduledInputs, 1, 1436.0f, 29.0f);
+        const ScenarioResult r = runScenario("10_run_button", std::move(options));
+        CHECK(r.state.running);
+        CHECK(r.state.captureId == 1000);
+    }
+
+    // Single button: perform one capture and stop.
+    {
+        sv::AppOptions options;
+        options.scheduledInputs = {{1, mouseMotion(1343.0f, 29.0f)}};
+        click(options.scheduledInputs, 1, 1343.0f, 29.0f);
+        const ScenarioResult r = runScenario("11_single_button", std::move(options));
+        CHECK(!r.state.running);
+        CHECK(r.state.captureId == 1001);
+    }
+
+    // Eye icon on CH2 disables it; clicking the row selects CH2.
+    {
+        sv::AppOptions options;
+        options.scheduledInputs = {{1, mouseMotion(26.0f, 207.0f)}};
+        click(options.scheduledInputs, 1, 26.0f, 207.0f);
+        options.scheduledInputs.push_back({1, mouseMotion(150.0f, 207.0f)});
+        options.scheduledInputs.push_back({1, mouseButton(true, 150.0f, 207.0f)});
+        options.scheduledInputs.push_back({1, mouseButton(false, 150.0f, 207.0f)});
+        const ScenarioResult r = runScenario("12_channel_toggle_select", std::move(options));
+        CHECK(r.state.channelEnabled.size() == 4);
+        CHECK(!r.state.channelEnabled[1]);
+        CHECK(r.state.channelEnabled[0]);
+        CHECK(r.state.selected == 1);
+    }
+
+    // Escape clears the selection.
+    {
+        sv::AppOptions options;
+        options.scheduledInputs = {
+            {1, keyEvent(SDLK_ESCAPE, true)},
+            {1, keyEvent(SDLK_ESCAPE, false)},
+        };
+        const ScenarioResult r = runScenario("13_deselect", std::move(options));
+        CHECK(r.state.selected == -1);
+    }
+}
+
+void testFitAndHover() {
+    // Zoom in time, then click FIT Y (1318, 94); Y range should tighten to the visible slice.
+    {
+        const ScenarioResult baseline = runScenario("tmp_baseline", {});
+        const sv::Rect plot = baseline.state.plot;
+        const float ax = plot.x + plot.w * 0.55f;
+        const float ay = plot.y + plot.h * 0.40f;
+        sv::AppOptions options;
+        options.screenshotFrames = 2;
+        options.scheduledInputs = {
+            {1, mouseMotion(ax, ay)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {2, mouseMotion(1392.0f, 94.0f)},
+            {2, mouseButton(true, 1392.0f, 94.0f)},
+            {2, mouseButton(false, 1392.0f, 94.0f)},
+        };
+        const ScenarioResult r = runScenario("14_fit_y_button", std::move(options));
+        // FIT Y always recomputes the voltage range for the visible time window.
+        CHECK(std::abs(r.state.view.spanY() - baseline.state.view.spanY()) > 1e-4);
+        CHECK(r.state.view.spanY() > 1.0);
+        CHECK(r.state.view.spanY() < 12.0);
+        CHECK_NEAR(r.state.view.spanX(), baseline.state.view.spanX() * std::pow(0.86, 4.0), 1e-9);
+    }
+
+    // Hovering a trace should be detected and show the inspection overlay.
+    {
+        const ScenarioResult baseline = runScenario("tmp_baseline", {});
+        const sv::Rect plot = baseline.state.plot;
+        const sv::Viewport view = baseline.state.view;
+        const float x = plot.x + 220.0f; // CH4 burst gap
+        const float y = static_cast<float>(view.yForVoltage(-2.82, plot));
+        sv::AppOptions options;
+        options.screenshotFrames = 2;
+        options.scheduledInputs = {{1, mouseMotion(x, y)}};
+        const ScenarioResult r = runScenario("15_hover_trace", std::move(options));
+        CHECK(r.state.selected == 0); // hover must not change selection
+        CHECK(r.state.hoveredChannel == 3);
+        CHECK(!r.state.dragging);
+    }
+}
+
+} // namespace
+
+int main() {
+    std::filesystem::create_directories(kArtifactDir);
+
+    // Headless, deterministic environment: dummy video device, software renderer.
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "dummy");
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
+    SDL_SetHint(SDL_HINT_RENDER_VSYNC, "0");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    testBaseline();
+    testDragChannel();
+    testWheelZoomX();
+    testWheelZoomYWithShift();
+    testWheelZoomBothWithCtrl();
+    testPanAndReset();
+    testOverviewDragAndResize();
+    testTransportAndChannelButtons();
+    testFitAndHover();
+
+    SDL_Quit();
+
+    if (g_failures == 0) {
+        std::printf("All SmoothView UI interaction tests passed.\n");
+        return 0;
+    }
+    std::fprintf(stderr, "%d UI test(s) failed.\n", g_failures);
+    return 1;
+}

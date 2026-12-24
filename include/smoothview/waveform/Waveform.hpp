@@ -1,0 +1,135 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "smoothview/core/Types.hpp"
+
+namespace sv {
+
+struct Channel {
+    std::string name;
+    std::string subtitle;
+    Color color;
+    bool enabled = true;
+
+    /// Vertical display offset in volts. Sample data itself is stored without offset.
+    double offset = 0.0;
+
+    /// Sample values in volts.
+    std::vector<float> samples;
+};
+
+struct Capture {
+    uint64_t id = 0;
+    std::string sourceName = "Demo";
+    double sampleRate = 1.0;
+    std::vector<Channel> channels;
+
+    size_t sampleCount() const {
+        size_t count = 0;
+        for (const auto& channel : channels) {
+            count = std::max(count, channel.samples.size());
+        }
+        return count;
+    }
+
+    /// Duration covered by the capture. N samples at sampleRate span N periods.
+    double duration() const {
+        const size_t n = sampleCount();
+        if (n < 2 || sampleRate <= 0.0) {
+            return 0.0;
+        }
+        return static_cast<double>(n) / sampleRate;
+    }
+};
+
+struct Viewport {
+    double xMin = -0.005;
+    double xMax = 0.005;
+    double yMin = -4.0;
+    double yMax = 4.0;
+
+    double spanX() const { return xMax - xMin; }
+    double spanY() const { return yMax - yMin; }
+
+    double voltageAtY(double y, const Rect& plot) const {
+        if (plot.h <= 0.0f) {
+            return 0.0;
+        }
+        const double t = (static_cast<double>(y) - plot.y) / plot.h;
+        return yMax - t * spanY();
+    }
+
+    double timeAtX(double x, const Rect& plot) const {
+        if (plot.w <= 0.0f) {
+            return 0.0;
+        }
+        const double t = (static_cast<double>(x) - plot.x) / plot.w;
+        return xMin + t * spanX();
+    }
+
+    double yForVoltage(double voltage, const Rect& plot) const {
+        if (spanY() <= 0.0) {
+            return plot.centerY();
+        }
+        return plot.y + (yMax - voltage) / spanY() * plot.h;
+    }
+
+    double xForTime(double time, const Rect& plot) const {
+        if (spanX() <= 0.0) {
+            return plot.centerX();
+        }
+        return plot.x + (time - xMin) / spanX() * plot.w;
+    }
+};
+
+using TracePoint = Vec2;
+
+/// Converts a channel into a screen-space polyline.
+///
+/// When several samples fall into one pixel column, the column is reduced to
+/// its min/max envelope. When zoomed in, individual samples are emitted and
+/// connected in order. Y values are clamped just outside the plot so extreme
+/// spikes never create enormous geometry.
+std::vector<TracePoint> buildTrace(const Channel& channel,
+                                   const Viewport& viewport,
+                                   const Rect& plot,
+                                   double sampleRate,
+                                   float clampMargin = 96.0f);
+
+struct VerticalSpan {
+    bool valid = false;
+    float top = 0.0f;
+    float bottom = 0.0f;
+};
+
+/// Screen-space vertical span occupied by a channel inside one pixel column
+/// around `x`. Used for direct waveform picking.
+VerticalSpan traceSpanAtX(const Channel& channel,
+                          const Viewport& viewport,
+                          const Rect& plot,
+                          double sampleRate,
+                          float x);
+
+struct Measurements {
+    bool valid = false;
+    double minimum = 0.0;
+    double maximum = 0.0;
+    double vpp = 0.0;
+    double mean = 0.0;
+    double rms = 0.0;
+    double frequency = 0.0;
+};
+
+/// Measures the visible part of a channel in signal volts. Display offset is
+/// deliberately excluded: moving a trace is a view operation and must not
+/// change Vpp, RMS, mean or frequency.
+Measurements measureVisible(const Channel& channel,
+                            double sampleRate,
+                            double xMin,
+                            double xMax);
+
+} // namespace sv
