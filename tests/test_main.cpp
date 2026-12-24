@@ -4,6 +4,7 @@
 #include <string>
 
 #include "smoothview/core/Types.hpp"
+#include "smoothview/hardware/DscopeProtocol.hpp"
 #include "smoothview/waveform/Waveform.hpp"
 #include "waveform/DemoSource.hpp"
 
@@ -148,6 +149,83 @@ void testGeometry() {
     CHECK_NEAR(c.withAlpha(0.5f).a, 64.0, 1.0);
 }
 
+void testDscopeProtocol() {
+    using namespace sv::dscope;
+
+    CHECK(sizeof(CtlHeader) == 4);
+    CHECK(sizeof(CtlWriteCommand) == 64);
+    CHECK(sizeof(TriggerPosition) == 24);
+    CHECK(sizeof(DslSetting) == 372);
+    CHECK(alignUp(1, 512) == 512);
+    CHECK(alignUp(513, 512) == 1024);
+    CHECK(alignUp(2'000'988 + 512, 512) == 2'001'920);
+
+    CHECK(vgainForVdiv(1000) == 0x06CF00u);
+    CHECK(vgainForVdiv(2000) == 0x044F00u);
+    CHECK(vgainForVdiv(123) == 0u);
+    CHECK_NEAR(voltageScaleVoltsPerCount(1000), 10.0 / 235.0, 1e-7);
+
+    CHECK(computeSampleDivider(200'000'000, 1'000'000, 2) == 100u);
+    CHECK(computeSampleDivider(200'000'000, 100'000'000, 2) == 1u);
+    CHECK(computeSampleDivider(200'000'000, 50'000'000, 2) == 2u);
+    CHECK(computeSampleDivider(200'000'000, 0, 2) == 0u);
+
+    CHECK(computeOffsetLow(512, 930, 60) == 525u);
+    CHECK(computeOffsetLow(245, 920, 50) == 50u + 220u);
+    CHECK(makeOffsetCommand(0, 512, 930, 60) == 0x2000000020D10ULL);
+    CHECK(makeOffsetCommand(1, 512, 930, 60) == 0x2000000020D90ULL);
+
+    // Synthetic two-channel packet with 65536 samples per channel.
+    const uint64_t actualSamples = 65536;
+    const uint64_t limitSamples = 65536;
+    const size_t base = metadataByteOffset(actualSamples, 2);
+    CHECK(base == 131072u);
+    std::vector<uint8_t> buffer(base + 172, 0);
+    auto put16 = [&](size_t offset, uint16_t value) {
+        buffer[offset] = static_cast<uint8_t>(value & 0xFF);
+        buffer[offset + 1] = static_cast<uint8_t>(value >> 8);
+    };
+    auto put32 = [&](size_t offset, uint32_t value) {
+        buffer[offset] = static_cast<uint8_t>(value & 0xFF);
+        buffer[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+        buffer[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFF);
+        buffer[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFF);
+    };
+    put16(base + 0, kDsoPacketId);
+    put16(base + 2, 0x005A);
+    put32(base + 4, static_cast<uint32_t>(actualSamples) | 0x40000000u | 0x80000000u);
+    put32(base + 8, 100u | 0x80000000u);
+    buffer[base + 11] = static_cast<uint8_t>(0x80u | (2u << 3) | 3u); // toggle bit + trig channel/offset
+    buffer[base + 66] = 133;
+    buffer[base + 67] = 131;
+    buffer[base + 102] = 210;
+    buffer[base + 130] = 137;
+    buffer[base + 131] = 134;
+    buffer[base + 166] = 200;
+
+    const DsoMetadata meta = parseMetadata(buffer.data(), buffer.size(), actualSamples, 2);
+    CHECK(meta.valid);
+    CHECK(meta.packetId == kDsoPacketId);
+    CHECK(meta.vlen == 65536u);
+    CHECK(meta.sampleDivider == 100u);
+    CHECK(meta.measureValid);
+    CHECK(meta.streamMode);
+    CHECK(meta.triggerFlag == false);
+    CHECK(meta.dividerToggle);
+    CHECK(meta.triggerChannel == 2);
+    CHECK(meta.triggerOffset == 3);
+    CHECK(meta.ch0Max == 133 && meta.ch0Min == 131);
+    CHECK(meta.ch1Max == 137 && meta.ch1Min == 134);
+    CHECK(meta.hwOffset0 == 210 && meta.hwOffset1 == 200);
+    CHECK(decodedSampleCount(meta, limitSamples, 2) == 65536u);
+    CHECK(decodedSampleCount(meta, 1000, 2) == 1000u);
+
+    // Truncated buffer and wrong packet id must both be rejected.
+    CHECK(!parseMetadata(buffer.data(), base + 100, actualSamples, 2).valid);
+    put16(base + 0, 0x1234);
+    CHECK(!parseMetadata(buffer.data(), buffer.size(), actualSamples, 2).valid);
+}
+
 } // namespace
 
 int main() {
@@ -156,6 +234,7 @@ int main() {
     testDemoCapture();
     testMeasurements();
     testTraceDecimation();
+    testDscopeProtocol();
 
     if (g_failures == 0) {
         std::printf("All SmoothView tests passed.\n");

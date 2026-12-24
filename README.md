@@ -120,6 +120,32 @@ SDL_VIDEODRIVER=offscreen ./build/SmoothView --allow-software \
 
 > 说明：`--screenshot` 写出的文件是 SDL 原生保存的 BMP；需要 PNG 时可使用 ImageMagick 等工具转换。
 
+### 硬件协议探针（可选）
+
+如果系统有 `libusb-1.0` 开发包（`pkg-config libusb-1.0`），CMake 会额外构建 `dscope_probe`；它不依赖 SDL，也不属于主程序运行路径。
+
+```bash
+# FPGA 位流已加载时可直接采集；未加载时通过 --bitstream 指定厂商位流文件
+./build/dscope_probe --rate 1000000 --samples 65536 --vdiv 1000 --offset 512
+./build/dscope_probe --bitstream /path/to/DSCopeU2P20.bin \
+    --rate 1000000 --samples 65536 --vdiv 1000 --offset 512 --csv capture.csv
+```
+
+探针只做以下操作：读取固件/状态/HDL 版本；在 `FPGA_DONE=0` 且提供了位流时执行 FPGA 配置；按默认表配置双通道 DSO；ARM；读取触发头与数据包；解析状态块并打印两个通道的原始值统计、边沿平均周期；可选导出原始 8 位样本 CSV。它**不会写入 EEPROM/NVM 或固件**，当前使用默认前端表与试验性 offset，输出的原始值不能当作已校准电压。构建时可使用 `-DSMOOTHVIEW_BUILD_HARDWARE_PROBE=OFF` 关闭。
+
+本机实测输出示例（CH0 接方波校准端）：
+
+```text
+DSCope U2P20 | firmware 2.2 (read 2)
+HDL version: 0x0E
+ARM ok (setting 372 bytes, BULK_WR value 186)
+Trigger header: got=512 check_id=0x55555555
+Data packet: got=131584 bytes (expected 131584)
+Metadata: pkt=0xA500 vlen=65536 divider=100 trig_ch=0 trig_off=0 stream=1 measure_valid=1 tog=1
+Channel 0: raw min=62 max=132 mean=97.19 rms=103.12 transitions=152 edge_period=499.7 samples (~2001.314 Hz)
+Channel 1: raw min=135 max=137 mean=135.99 rms=135.99 transitions=0
+```
+
 ## 测试
 
 ```bash
@@ -128,11 +154,12 @@ ctest --test-dir build --output-on-failure
 
 包含两层测试：
 
-1. **`smoothview_tests`**：核心数学与数据模型测试
+1. **`smoothview_tests`**：核心数学、数据模型与协议解析测试
    - 视口坐标映射、几何辅助
    - Demo 采集数据尺寸/采样率
    - 测量（Vpp、RMS、均值、频率；验证偏置不影响测量）
    - 抽取（高密度 min/max、低密度逐点、命中垂直区间）
+   - DSCope 协议结构体大小、采样分频、VGA 表、offset 命令编码、状态块解析（含 `0xA500` 包校验、截断/错误包拒绝）。
 
 2. **`smoothview_ui_tests`**：真正的 UI 交互回归，不弹出任何窗口
    - 使用 SDL 官方的无头测试思路：`dummy` 视频驱动 + 隐藏窗口 + 软件渲染器（仅测试环境）。
@@ -175,8 +202,8 @@ ctest --test-dir build --output-on-failure
 硬件现状：
 
 - 本机已识别 **DSCope U2P20 (`2a0e:0027`)**，固件版本 `2.2`。
-- 已通过独立协议探针实机验证：FPGA 位流加载成功（`HW_STATUS 0xB0 → 0xC9`，HDL `0x0E`）、DSL ARM 成功、512 字节触发位置包与数据包读取成功、状态块解析成功。
-- 把一路通道接到示波器自带方波校准端后，**CH0** 采集到约 **2 kHz、占空比约 50%、约 2.9 Vpp** 的稳定方波（1 MSa/s、65536 点、1 V/div、未加载 EEPROM 校准的试验配置）。CH1 为常数，说明校准信号接在 CH0。
+- 已通过仓库内独立协议探针 `tools/dscope_probe.cpp` 实机验证：FPGA 位流加载成功（`HW_STATUS 0xB0 → 0xC9`，HDL `0x0E`）、DSL ARM 成功、512 字节触发位置包与数据包读取成功、状态块解析成功。
+- 把一路通道接到示波器自带方波校准端后，**CH0** 采集到约 **2 kHz、占空比约 50%、约 2.9 Vpp** 的稳定方波（1 MSa/s、65536 点、1 V/div、未加载 EEPROM 校准的试验配置）；探针程序测得边沿平均周期 499.7 个采样点（约 2001 Hz）。CH1 为常数，说明校准信号接在 CH0。
 - v0.1.0 的界面运行在内置 Demo 信号源上；硬件采集尚未接入 UI。原因是当前未校准配置下 raw 零点与状态块 `hw_offset` 的映射还未对齐（详见协议笔记第 7.1 节），需要接入 EEPROM 校准/零点校准后再把硬件波形显示为可信的电压值。
 - 仓库不包含任何厂商 `.bin` / `.fw` 二进制文件；实机测试时位流文件取自本机参考工程目录，不随仓库分发。
 - 详细实测记录见 [`docs/dsview-oscilloscope-protocol.md`](docs/dsview-oscilloscope-protocol.md) 第 7.1 节。
@@ -192,6 +219,7 @@ SmoothView/
 │   └── images/                           # README 截图
 ├── include/smoothview/
 │   ├── core/Types.hpp                    # Color / Vec2 / Rect
+│   ├── hardware/DscopeProtocol.hpp       # DSCope 常量/结构/命令与状态块解析
 │   ├── render/RenderBackend.hpp          # 与后端无关的 2D 绘制接口
 │   └── waveform/Waveform.hpp             # Capture / Channel / Viewport / 测量与抽取声明
 ├── src/
@@ -199,13 +227,17 @@ SmoothView/
 │   ├── app/
 │   │   ├── App.hpp / App.cpp             # 界面状态机、布局、绘制、输入处理
 │   │   └── Theme.hpp                     # 调色板
+│   ├── hardware/
+│   │   └── DscopeProtocol.cpp            # 协议解析实现（不依赖 libusb，可单测）
 │   ├── render/sdl/
-│   │   ├── SdlRenderBackend.hpp / .cpp   # SDL3 渲染后端（几何、圆角、抗锯齿线、文字缓存）
-│   ├── waveform/
-│   │   ├── Waveform.cpp                  # 抽取、命中、测量
-│   │   └── DemoSource.cpp                # 六帧 Demo 信号生成
+│   │   └── SdlRenderBackend.hpp / .cpp   # SDL3 渲染后端（几何、圆角、抗锯齿线、文字缓存）
+│   └── waveform/
+│       ├── Waveform.cpp                  # 抽取、命中、测量
+│       └── DemoSource.cpp                # 六帧 Demo 信号生成
+├── tools/
+│   └── dscope_probe.cpp                  # 可选 libusb 硬件探针（独立于 UI）
 ├── tests/
-│   ├── test_main.cpp                     # 核心单元测试
+│   ├── test_main.cpp                     # 核心与协议单元测试
 │   └── ui_test_main.cpp                  # 无头 UI 交互回归
 └── .deps/                                # 本地开发依赖（不入库）
 ```
@@ -213,7 +245,7 @@ SmoothView/
 ## 设计要点
 
 - **逻辑像素渲染**：应用在逻辑像素坐标中布局；SDL 后端通过 `SDL_SetRenderLogicalPresentation` 处理 HiDPI 输出缩放，并按设备像素比缓存文字纹理。
-- **后端抽象**：`RenderBackend` 只暴露矢量图元、裁剪、文字、截图；SDL 后端用 `SDL_RenderGeometry` 实现带羽化边缘的粗线/折线和圆角矩形。以后如需增加其他渲染后端（例如某些平台的专用 API），不需要改 `App`。
+- **后端抽象**：`RenderBackend` 只暴露矢量图元、裁剪、文字、截图；SDL 后端用 `SDL_RenderGeometry` 实现带羽化边缘的粗线/折线和圆角矩形。绘制逻辑不直接依赖 SDL 绘制 API，便于后续维护和扩展。
 - **直接操作优先**：选中通道不靠传统旋钮，而是直接在画布命中轨迹；`traceSpanAtX` 按像素列计算垂直范围，因此方波/包络也能准确命中。
 - **采集环与交互解耦**：Demo 采集帧预先计算；拖拽期间推迟采集帧切换，松开后恢复，避免拖拽目标跳动。
 - **实时测量与偏置分离**：`measureVisible()` 只对原始信号作测量，拖拽通道的显示偏置不改变 Vpp/RMS/频率/均值，避免“拖动视图改变测量结果”。

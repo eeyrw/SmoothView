@@ -354,8 +354,7 @@ U2P20 双通道 1 Mpts 的典型值：
 | 0 | `pkt_id` | `uint16`，有效值 `0xA500`（`DSO_PKTID`） |
 | 2 | 未知/保留 | 实测为 `0x005A`；参考代码未使用 |
 | 4 | `vlen` / `stream_mode` / `measure_valid` | `uint32`：bits 0–27 = `vlen`；bit30 = `measure_valid`；bit31 = `stream_mode` |
-| 8 | `sample_divider` / flags | `uint32`：bits 0–23 = `sample_divider`；bit30 = `trig_flag`；bit31 = `sample_divider_tog` |
-| 11 | 触发通道/偏移 | `buf[B+11]` 的 bits 3–5 = `trig_ch`，bits 0–2 = `trig_offset` |
+| 8 | `sample_divider` / flags / 触发通道 | `uint32`：bits 0–23 = `sample_divider`；bit30 = `trig_flag`；bit31 = `sample_divider_tog`。最高字节 `buf[B+11]` 与触发字段共用：bits 3–5（整字 bits 27–29）= `trig_ch`，bits 0–2（整字 bits 24–26）= `trig_offset` |
 | 66, 67 | `ch0_max`, `ch0_min` | 各 1 字节（实测 `0x85, 0x83`） |
 | 68, 72, 76, 80 | `ch0_cyc_cnt/tlen/plen/llen` | 各 `uint32` |
 | 84 | `ch0_level_valid/plevel` | `uint32` 的 bit15 / bit14 |

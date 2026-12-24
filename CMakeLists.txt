@@ -14,6 +14,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(SMOOTHVIEW_BUILD_TESTS "Build SmoothView unit tests" ON)
+option(SMOOTHVIEW_BUILD_HARDWARE_PROBE "Build the optional DSCope USB protocol probe (requires libusb-1.0)" ON)
 
 # Optional project-local development prefix. This keeps the repository clean
 # while still allowing a checkout to build without system-wide packages.
@@ -39,6 +40,7 @@ find_package(SDL3_ttf CONFIG REQUIRED)
 add_library(smoothview_core STATIC
     src/waveform/Waveform.cpp
     src/waveform/DemoSource.cpp
+    src/hardware/DscopeProtocol.cpp
 )
 target_include_directories(smoothview_core
     PUBLIC
@@ -86,6 +88,22 @@ smoothview_enable_warnings(SmoothView)
 
 include(GNUInstallDirs)
 install(TARGETS SmoothView RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+if(SMOOTHVIEW_BUILD_HARDWARE_PROBE)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
+    endif()
+    if(LIBUSB_FOUND)
+        message(STATUS "SmoothView: building optional dscope_probe (libusb ${LIBUSB_VERSION})")
+        add_executable(dscope_probe tools/dscope_probe.cpp)
+        target_link_libraries(dscope_probe PRIVATE smoothview_core PkgConfig::LIBUSB)
+        smoothview_enable_warnings(dscope_probe)
+        install(TARGETS dscope_probe RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    else()
+        message(STATUS "SmoothView: libusb-1.0 not found, dscope_probe will not be built")
+    endif()
+endif()
 
 if(SMOOTHVIEW_BUILD_TESTS)
     enable_testing()
