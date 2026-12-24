@@ -2,7 +2,7 @@
 
 新一代示波器波形显示 UI：基于 **SDL3** 的显卡加速渲染，抛弃传统旋钮面板思维，直接用鼠标在波形画布上缩放、平移、选中并拖拽通道。**只显示真实 DSCope U2P20 采集数据，不包含模拟信号源。**
 
-当前版本：**v0.5.5**（单通道 2 Mpts/200 MSa/s、更高刷新率采集、FFTW3 加速 FFT、频谱显示增强、更大字号 UI）。
+当前版本：**v0.6.0**（单通道 2 Mpts/200 MSa/s、更高刷新率采集、FFTW3 加速 FFT、频谱显示增强、更大字号 UI、应用菜单安装与 DEB/TGZ 打包）。
 
 ![SmoothView 真实硬件采集](docs/images/smoothview-dscope.png)
 
@@ -180,6 +180,41 @@ SDL_VIDEODRIVER=offscreen ./build/SmoothView --allow-software \
 
 > `--screenshot` 写出的文件是 SDL 原生保存的 BMP；需要 PNG 时可用 ImageMagick 等工具转换。
 
+### 安装到应用菜单与打包
+
+**用户级安装（推荐，无需 root）**：安装到 `~/.local`，包含程序、内置 FPGA 位流、SDL3_ttf 运行库、图标和 `.desktop` 菜单项。
+
+```bash
+./scripts/install-local.sh
+# 或者手动执行：
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cmake --install build --prefix "$HOME/.local"
+```
+
+安装后在应用菜单搜索 **SmoothView** 即可看到（如果菜单未立即刷新，执行 `update-desktop-database "$HOME/.local/share/applications"` 或重新登录桌面）。桌面入口使用绝对 `Exec` 路径，不依赖 `~/.local/bin` 是否在 `PATH` 中。
+
+**系统级安装**：
+
+```bash
+sudo cmake --install build --prefix /usr/local
+```
+
+**生成 DEB / TGZ 安装包**：
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+cpack --config build/CPackConfig.cmake -G DEB
+cpack --config build/CPackConfig.cmake -G TGZ
+# 产物在 build/dist/：
+#   smoothview_<version>_amd64.deb
+#   smoothview-<version>-linux-x86_64.tar.gz
+sudo apt install ./build/dist/smoothview_*.deb
+```
+
+DEB 包依赖系统提供 `libusb-1.0-0`、`libfftw3-single3`、`libsdl3-0`；构建机使用 `.deps` 时会把 `libSDL3_ttf.so.0` 一起打包到 `/usr/lib`（安装 RPATH 为 `$ORIGIN/../lib`），不再依赖源码目录。
+
 硬件运行说明：
 
 - 启动时在创建窗口前完成设备打开与首帧采集；失败时打印原因并直接退出，绝不回退到模拟信号。
@@ -261,9 +296,16 @@ SmoothView/
 ├── docs/
 │   ├── dsview-oscilloscope-protocol.md   # DSCope 协议与实机记录
 │   └── images/smoothview-dscope.png      # 真实硬件采集截图
+├── assets/
+│   ├── smoothview.svg                    # 应用图标矢量源
+│   └── icons/smoothview-*.png            # 菜单/桌面图标 16–256 px
 ├── firmware/
 │   ├── DSCopeU2P20.bin                   # 内置 FPGA 位流（插拔后自动加载）
 │   └── README.md                         # 位流来源、大小与 SHA-256
+├── packaging/
+│   └── InstallDesktop.cmake.in           # 安装时生成 .desktop 菜单项
+├── scripts/
+│   └── install-local.sh                  # 一键构建并安装到 ~/.local
 ├── include/smoothview/
 │   ├── core/Types.hpp                    # Color / Vec2 / Rect
 │   ├── hardware/DscopeProtocol.hpp       # DSCope 常量/结构/命令与状态块解析

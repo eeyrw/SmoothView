@@ -1,0 +1,35 @@
+# Executed by `cmake --install` so CMAKE_INSTALL_PREFIX reflects --prefix.
+set(_smoothview_root "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+string(REGEX REPLACE "/+" "/" _smoothview_root "${_smoothview_root}")
+set(_smoothview_apps_dir "${_smoothview_root}/@SMOOTHVIEW_DESKTOP_DATADIR@/applications")
+set(_smoothview_icon_dir "${_smoothview_root}/@SMOOTHVIEW_DESKTOP_DATADIR@/icons/hicolor")
+set(_smoothview_exec "${CMAKE_INSTALL_PREFIX}/@SMOOTHVIEW_DESKTOP_BINDIR@/SmoothView")
+string(REGEX REPLACE "/+" "/" _smoothview_exec "${_smoothview_exec}")
+
+file(MAKE_DIRECTORY "${_smoothview_apps_dir}")
+file(WRITE "${_smoothview_apps_dir}/smoothview.desktop"
+"[Desktop Entry]\n"
+"Type=Application\n"
+"Version=1.0\n"
+"Name=SmoothView\n"
+"GenericName=Oscilloscope\n"
+"Comment=Direct-manipulation oscilloscope UI for DSCope U2P20\n"
+"Exec=\"${_smoothview_exec}\"\n"
+"Icon=smoothview\n"
+"Terminal=false\n"
+"Categories=Science;Electronics;Engineering;\n"
+"Keywords=oscilloscope;DSCope;waveform;scope;USB;\n"
+"StartupNotify=true\n"
+"StartupWMClass=SmoothView\n")
+
+find_program(_smoothview_update_desktop update-desktop-database)
+if(_smoothview_update_desktop)
+    execute_process(COMMAND "${_smoothview_update_desktop}" -q "${_smoothview_apps_dir}"
+                    RESULT_VARIABLE _smoothview_rc ERROR_QUIET OUTPUT_QUIET)
+endif()
+find_program(_smoothview_gtk_update gtk-update-icon-cache)
+if(_smoothview_gtk_update AND EXISTS "${_smoothview_icon_dir}/index.theme")
+    execute_process(COMMAND "${_smoothview_gtk_update}" -q -t -f "${_smoothview_icon_dir}"
+                    RESULT_VARIABLE _smoothview_rc ERROR_QUIET OUTPUT_QUIET)
+endif()
+message(STATUS "SmoothView: desktop entry installed: ${_smoothview_apps_dir}/smoothview.desktop")

@@ -476,7 +476,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.5.5）
+## 9. SmoothView 硬件后端现状（v0.6.0）
 
 已实现并接入 UI 的部分：
 
