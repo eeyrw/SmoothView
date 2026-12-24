@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.4.0";
+constexpr const char* kVersion = "0.4.1";
 
 struct CommandLine {
     int width = 1500;
@@ -66,7 +66,8 @@ void printUsage() {
         "  Drag a trace              Select it and move that channel vertically\n"
         "  Drag overview window      Move the visible time window; drag its edges to resize\n"
         "  Double-click canvas       Reset the view\n"
-        "  AUTO button / A key       Auto range hardware timebase and V/div\n"
+        "  Wheel time zoom           Auto-select hardware sample rate after zoom settles\n"
+        "  AUTO button / A key       Auto range record window and V/div\n"
         "\n"
         "Keyboard:\n"
         "  Space  run / pause      S  single shot       1-4  select channel\n"

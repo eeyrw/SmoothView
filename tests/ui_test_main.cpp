@@ -722,6 +722,42 @@ void testFeatureControlsAndFft() {
         CHECK_NEAR(r.state.view.xMax, 400384.0 / 100'000'000.0, 1e-9);
         CHECK_NEAR(r.state.view.spanY(), 2.4, 0.05);
     }
+
+    // Smart timebase: zooming into the time view automatically re-acquires at
+    // a higher sample rate (up to 100 MSa/s) instead of stretching the old
+    // 1 MSa/s capture. The 120 ms debounce needs real paced frames.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 5;
+        options.screenshotDelayMs = 750;
+        const float ax = plot.x + plot.w * 0.55f;
+        const float ay = plot.y + plot.h * 0.40f;
+        options.scheduledInputs = {
+            {1, mouseMotion(ax, ay)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+        };
+        const ScenarioResult r = runScenario("25_smart_timebase_zoom", std::move(options));
+        const double newSpan = 0.008192 * std::pow(0.86, 4.0);
+        const uint64_t expectedSamples =
+            static_cast<uint64_t>(std::ceil(newSpan * 100'000'000.0 / 1024.0)) * 1024ULL;
+        CHECK(r.state.request.sampleRateHz == 100'000'000ULL);
+        CHECK(r.state.request.samplesPerChannel == expectedSamples);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.sampleRateHz == 100'000'000ULL);
+        CHECK(applied.samplesPerChannel == expectedSamples);
+        CHECK(fake->acquireCount.load() >= 1);
+        CHECK(r.state.captureId == 3001);
+        CHECK_NEAR(r.state.sampleRate, 100'000'000.0, 1.0);
+        CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
+        CHECK_NEAR(r.state.view.xMax,
+                   static_cast<double>(expectedSamples) / 100'000'000.0, 1e-9);
+    }
 }
 
 void testExternalCaptureSource() {

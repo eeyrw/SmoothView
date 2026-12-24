@@ -16,6 +16,45 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
 
+constexpr uint64_t kAutoTimebaseMaxSamples = 1'000'000;
+constexpr uint64_t kAutoTimebaseDebounceNs = 250'000'000ULL;
+
+struct AutoTimebasePlan {
+    uint64_t sampleRateHz = 1'000'000;
+    uint64_t samplesPerChannel = 8192;
+};
+
+bool isSupportedSampleRate(uint64_t rate) {
+    for (uint64_t candidate : kCaptureSampleRateChoicesHz) {
+        if (candidate == rate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AutoTimebasePlan planAutoTimebase(double durationSeconds) {
+    AutoTimebasePlan plan;
+    const double duration = std::max(durationSeconds, 1e-9);
+    // Highest supported sample rate whose record still fits in hardware memory.
+    // A tiny tolerance avoids dropping a rate step for a sub-1024-sample
+    // alignment difference (for example 100 MSa/s × 10 ms = 1,000,000 pts).
+    const double maxSamples = static_cast<double>(kAutoTimebaseMaxSamples) * 1.001;
+    for (uint64_t rate : kCaptureSampleRateChoicesHz) {
+        if (static_cast<double>(rate) * duration <= maxSamples) {
+            plan.sampleRateHz = rate;
+        } else {
+            break;
+        }
+    }
+    const double rawSamples = static_cast<double>(plan.sampleRateHz) * duration;
+    uint64_t samples =
+        static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
+    samples = std::clamp<uint64_t>(samples, 1024ULL, kAutoTimebaseMaxSamples);
+    plan.samplesPerChannel = samples;
+    return plan;
+}
+
 struct AxisTicks {
     double majorStep = 1.0;
     double minorStep = 0.2;
@@ -450,6 +489,13 @@ App::Layout App::computeLayout() const {
 
 void App::update(uint64_t nowNs) {
     pollCaptureResult(nowNs);
+    if (autoTimebasePending_ && nowNs >= autoTimebaseDeadlineNs_) {
+        if (dragMode_ == DragMode::None && !mouseDown_ && !isCaptureBusy()) {
+            applyAutoTimebase();
+        } else {
+            autoTimebaseDeadlineNs_ = nowNs + 50'000'000ULL;
+        }
+    }
     if (running_ && capture_) {
         if (dragMode_ == DragMode::None && !mouseDown_) {
             if (nowNs >= nextAcquireNs_ && !isCaptureBusy()) {
@@ -2462,6 +2508,71 @@ Viewport App::defaultView() const {
     return view;
 }
 
+void App::scheduleAutoTimebase() {
+    if (!capture_ || !captureSource_ || plotMode_ != PlotMode::Time) {
+        return;
+    }
+    autoTimebasePending_ = true;
+    autoTimebaseDeadlineNs_ = SDL_GetTicksNS() + kAutoTimebaseDebounceNs;
+}
+
+void App::applyAutoTimebase() {
+    autoTimebasePending_ = false;
+    autoTimebaseDeadlineNs_ = 0;
+    if (!capture_ || !captureSource_ || plotMode_ != PlotMode::Time) {
+        return;
+    }
+    const double span = view_.spanX();
+    if (!(span > 0.0)) {
+        return;
+    }
+
+    // 1) Pick the highest rate that fits the current visible window into the
+    //    hardware record memory.
+    const AutoTimebasePlan feasible = planAutoTimebase(span);
+    // 2) Keep the timebase monotonic: zooming in can raise the sample rate
+    //    (more detail), while zooming out only lowers it when the longer record
+    //    no longer fits memory at the current rate.
+    uint64_t currentRate = request_.sampleRateHz;
+    if (!isSupportedSampleRate(currentRate)) {
+        currentRate = feasible.sampleRateHz;
+    }
+    const double currentDuration = capture_ ? capture_->duration() : 0.0;
+    const bool needLongerRecord = span > currentDuration * 1.005;
+    uint64_t desiredRate = feasible.sampleRateHz;
+    if (needLongerRecord) {
+        desiredRate = std::min(currentRate, feasible.sampleRateHz);
+    } else {
+        desiredRate = std::max(currentRate, feasible.sampleRateHz);
+    }
+
+    const double rawSamples = static_cast<double>(desiredRate) * span;
+    uint64_t targetSamples =
+        static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
+    targetSamples = std::clamp<uint64_t>(targetSamples, 1024ULL,
+                                         kAutoTimebaseMaxSamples);
+
+    if (desiredRate == request_.sampleRateHz) {
+        if (!needLongerRecord || targetSamples <= request_.samplesPerChannel) {
+            return;
+        }
+    }
+    if (desiredRate == request_.sampleRateHz &&
+        targetSamples == request_.samplesPerChannel) {
+        return;
+    }
+
+    CaptureRequest next = request_;
+    next.sampleRateHz = desiredRate;
+    next.samplesPerChannel = targetSamples;
+    request_ = next;
+    markConfigChanged(true);
+    pendingAutoFitVersion_ = configVersion_;
+    pendingAutoFit_ = true;
+    fftAutoView_ = true;
+    spectrumDirty_ = true;
+}
+
 void App::autoSet() {
     if (!capture_ || !captureSource_ || capture_->channels.empty()) {
         return;
@@ -2493,31 +2604,16 @@ void App::autoSet() {
         }
     }
 
-    // Horizontal auto range: show about eight periods at the highest supported
-    // sample rate that fits within a responsive record length. With no
-    // detectable period keep the current record duration.
+    // Horizontal auto range: show about eight periods, using the highest
+    // sample rate that fits the visible window into hardware record memory.
     constexpr double kTargetCycles = 8.0;
-    constexpr uint64_t kAutoMaxSamples = 524'288; // 512 Ki samples/channel
     double targetDuration = frequency > 0.0 ? kTargetCycles / frequency : oldDuration;
     targetDuration = std::clamp(targetDuration, 10e-6, 2.0);
-
-    uint64_t bestRate = kCaptureSampleRateChoicesHz[0];
-    for (uint64_t rate : kCaptureSampleRateChoicesHz) {
-        if (static_cast<double>(rate) * targetDuration <=
-            static_cast<double>(kAutoMaxSamples)) {
-            bestRate = rate;
-        } else {
-            break;
-        }
-    }
-    uint64_t samples = static_cast<uint64_t>(
-        std::llround(static_cast<double>(bestRate) * targetDuration));
-    samples = (samples + 1023ULL) & ~1023ULL;
-    samples = std::clamp<uint64_t>(samples, 8192ULL, kAutoMaxSamples);
+    const AutoTimebasePlan plan = planAutoTimebase(targetDuration);
 
     CaptureRequest next = request_;
-    next.sampleRateHz = bestRate;
-    next.samplesPerChannel = samples;
+    next.sampleRateHz = plan.sampleRateHz;
+    next.samplesPerChannel = plan.samplesPerChannel;
 
     // Vertical auto range for each enabled hardware channel: pick the most
     // sensitive V/div that keeps the full swing with margin, and move the
@@ -2557,6 +2653,8 @@ void App::autoSet() {
     next.vdivMv = next.channels[0].vdivMv ? next.channels[0].vdivMv : next.vdivMv;
 
     request_ = next;
+    autoTimebasePending_ = false;
+    autoTimebaseDeadlineNs_ = 0;
     markConfigChanged(true);
     // Wait for the matching capture before refitting the view, so a stale
     // in-flight frame cannot overwrite the new timebase.
@@ -2671,6 +2769,7 @@ void App::zoomX(double factor, float anchorX) {
     view_.xMax = view_.xMin + newSpan;
     clampView();
     statsDirty_ = true;
+    scheduleAutoTimebase();
 }
 
 void App::zoomY(double factor, float anchorY) {
@@ -3294,6 +3393,9 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
 void App::handleMouseUp(const SDL_MouseButtonEvent& event) {
     mouse_ = {event.x, event.y};
     bool configChangedByDrag = false;
+    const bool timeSpanChangedByDrag =
+        (dragMode_ == DragMode::OverviewLeft || dragMode_ == DragMode::OverviewRight) &&
+        dragMoved_;
     if (dragMode_ == DragMode::Pan && !dragMoved_ && hasLayout_ &&
         plotMode_ == PlotMode::Time && lastLayout_.plot.contains(mouse_)) {
         selected_ = -1;
@@ -3312,6 +3414,9 @@ void App::handleMouseUp(const SDL_MouseButtonEvent& event) {
     dragMoved_ = false;
     if (configChangedByDrag) {
         markConfigChanged(true);
+    }
+    if (timeSpanChangedByDrag) {
+        scheduleAutoTimebase();
     }
     updateCursor();
 }

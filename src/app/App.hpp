@@ -234,6 +234,8 @@ private:
 
     Viewport defaultView() const;
     void autoSet();
+    void scheduleAutoTimebase();
+    void applyAutoTimebase();
     void fitX();
     void fitY(bool visibleOnly);
     void resetView();
@@ -268,6 +270,8 @@ private:
     bool forceRecapture_ = false;
     uint64_t pendingAutoFitVersion_ = 0;
     bool pendingAutoFit_ = false;
+    bool autoTimebasePending_ = false;
+    uint64_t autoTimebaseDeadlineNs_ = 0;
 
     // Asynchronous hardware capture. The worker thread is the only thread that
     // calls captureSource_->acquire() once the UI loop has started; results are

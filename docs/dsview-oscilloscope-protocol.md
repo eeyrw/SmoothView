@@ -235,7 +235,7 @@ cmd        = 0x10 + (index << 7) + (dso_offset << 8)
 
 `offset` 的低 8 位会作为状态块中的 `hw_offset` 返回；`vpos_trans` 与 `preoff` 来自 `cmd_zero_info`（EEPROM）或 profile 默认值。正确使用 `offset=128` 时，raw 零点约等于 `hw_offset`；残余的 4–8 个 code 偏差由 EEPROM 的 `preoff/vpos_trans` 修正或由参考代码的 zero 校准消除。
 
-本机实测（v0.4.0）确认状态块 `hw_offset0/1` 与下发的 `offset` 代码一致（`offset=30/80/128/180/220/245` 时读回相同数值），且逐通道独立生效。`offset` 直接决定 0 V 对应的 raw code：`V = (offset - raw) * vdiv*10/235/1000`。因此自动垂直量程可用 `offset = clamp(round(128 + centerVoltage / (vdiv*10/235/1000)), 10, 245)` 将任意直流中点移到 ADC 中间；实测 CH0 0–2.94 V 方波设为 500 mV/div、`offset=197` 后完整无削顶并充分利用 ADC 范围。
+本机实测（v0.4.x）确认状态块 `hw_offset0/1` 与下发的 `offset` 代码一致（`offset=30/80/128/180/220/245` 时读回相同数值），且逐通道独立生效。`offset` 直接决定 0 V 对应的 raw code：`V = (offset - raw) * vdiv*10/235/1000`。因此自动垂直量程可用 `offset = clamp(round(128 + centerVoltage / (vdiv*10/235/1000)), 10, 245)` 将任意直流中点移到 ADC 中间；实测 CH0 0–2.94 V 方波设为 500 mV/div、`offset=197` 后完整无削顶并充分利用 ADC 范围。
 
 ### 4.4 采样率与触发默认参数
 
@@ -245,7 +245,7 @@ cmd        = 0x10 + (index << 7) + (dso_offset << 8)
 - 触发关闭时（`trigger_en = 0`，`trigger_stages = 0`，所有 `trigger0/1` 为 `'X'`）：
   `trigger_source` 默认为 `DSO_TRIGGER_AUTO`（来自 `dscope.c` 初始化），`trigger_slope = DSO_TRIGGER_RISING (0)`，`trigger_margin = 8`，`trigger_holdoff = 0`，`trigger_hpos = 0`，`trig_value = 128`（8 位中点）。
 - 触发源编码：`trigger_source = (trigger_channel << 4) | source`；`source` 低 4 位枚举 `AUTO=0, CH0=1, CH1=2, CH0&CH1=3, CH0|CH1=4`，高 4 位为自动触发时的通道（当前实现固定为 0）。
-- 实机验证（U2P20，v0.4.0）：即使 `DSL_setting.mode` 保持 `0x0010`（不置 `trigger_en` 位），只需依次下发触发位置/斜率/源/比较值/余量/holdoff 命令即可工作；触发源 `AUTO/CH0`、上升/下降沿均正常。
+- 实机验证（U2P20，v0.4.x）：即使 `DSL_setting.mode` 保持 `0x0010`（不置 `trigger_en` 位），只需依次下发触发位置/斜率/源/比较值/余量/holdoff 命令即可工作；触发源 `AUTO/CH0`、上升/下降沿均正常。
 - 触发比较值按通道各自量程换算：`raw = round(offset_code - levelVolts / (vdivmV*10/235/1000))`，CH0/CH1 分别写入 `0x38 + (code0<<8) + (code1<<16)`（单源触发时只需对应通道正确）。
 - 触发位置：`hpos = pct * enabled_channels * limit_samples / 200`（源码公式与实测一致）。1 MSa/s × 8192 点下 10%–90% 各档上升沿位置误差 ≤1 个采样点；50 MSa/s × 400384 点、1.5 V 上升沿 50% 时触发沿正好落在第 200192 点（与 50% 窗口位置一致）。
 
@@ -459,13 +459,13 @@ vlen != 0
 - VGA 信息地址：`(zero_big_addr << 8) + vga_addr`，`vga_addr = zero_addr + 30`；
 - 若读回的首字节地址字段不匹配，认为 EEPROM 无效并回退到默认表。
 
-SmoothView v0.4.0 的 `DscopeSource::open()` 会按通道读取上述两个 EEPROM 块，并一次性缓存全部 8 个档位的 `preoff`、`vpos_trans` 与 `vgain`；每次采集按请求的逐通道 `vdivMv` 下发 VDIV/OFFSET 命令；读取失败或值无效的档位回退到默认表。**不写 EEPROM/NVM**。
+SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPROM 块，并一次性缓存全部 8 个档位的 `preoff`、`vpos_trans` 与 `vgain`；每次采集按请求的逐通道 `vdivMv` 下发 VDIV/OFFSET 命令；读取失败或值无效的档位回退到默认表。**不写 EEPROM/NVM**。
 
 尚未移植：参考代码 `dso_zero()` 自动零点/细增益校准状态机、`dsl_probe_cali_fgain()`、`AUTO_VGAIN` 的 `vpos_trans` 修正以及单通道 comb 补偿。由于这些校准未做，绝对电压精度仍属实验性质。
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.4.0）
+## 9. SmoothView 硬件后端现状（v0.4.1）
 
 已实现并接入 UI 的部分：
 
@@ -482,7 +482,8 @@ SmoothView v0.4.0 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
    - 采集结果由工作线程写回，UI 线程在帧边界取用；若结果到达时正在拖拽/按键，会等手势结束后再应用；
    - 新采集帧保留用户拖动过的通道显示偏置与显隐状态；采集失败时保留最后一帧，顶部状态显示 `HW ERROR`，状态栏显示错误并停止自动采集；
    - 触发面板提供源/斜率/电平/HOLDOFF/NOISE；画布触发电平线与顶部位置标记可拖动；AC/DC 逐通道切换；MATH 运算与 FFT 视图独立维护状态；
-   - **AUTO 硬件量程**：按选中/首个有周期通道估频，选约 8 个周期的记录窗口与最高可用采样率（响应预算 512 Ki 点/通道）；逐通道选 V/div 并由硬件 offset 将信号中点居中，采集完成后自动适配 X/Y 视图。
+   - **AUTO 硬件量程**：按选中/首个有周期通道估频，选约 8 个周期的记录窗口，并在 1 Mpts/通道记录内存内选择可行的最高采样率（1 kHz 方波 → 100 MSa/s、约 800 kpts）；逐通道选 V/div 并由硬件 offset 将信号中点居中，采集完成后自动适配 X/Y 视图；
+   - **缩放自适应采样率（智能时基）**：滚轮/键盘缩放时间轴或拖动概览窗口边缘后，等待 250 ms 手势停稳，再按当前可见时间跨度重算采样率与深度（最高 100 MSa/s、最多 1 Mpts/通道）。放大时采样率只升不降（如默认 10.49 ms / 25 MSa/s 放大后升到 100 MSa/s）；缩小时保持当前采样率直到记录长度放不进 1 Mpts 内存才降低；默认启动仍为 25 MSa/s，不把 100 MSa/s 写死为默认。
 3. `main.cpp` CLI：
    - 唯一采集源为真实硬件：`--source dscope`（默认）；`--bitstream PATH`、`--rate HZ`（默认 25 MHz）、`--samples N`（默认 262144，最大约 1 Mpts）、`--vdiv MV`、`--offset N`；
    - 在创建窗口前打开设备并完成首帧采集；失败时打印原因并直接退出，**不回退模拟信号**。
@@ -494,6 +495,7 @@ SmoothView v0.4.0 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 - 逐通道 V/div 与 offset：同一请求中 CH0=500 mV/div/offset 200、CH1=1000 mV/div/offset 128 能同时正确换算；offset 代码与 `hw_offset` 一一对应。
 - AC 耦合：CH0 1 kHz 方波（0–2.94 V，DC 均值约 +1.45 V）切换 AC 后均值约 +0.05 V，范围约 ±1.49 V。
 - 触发：CH0 上升/下降沿与 AUTO 源均能触发；1.5 V 上升沿在 50 MSa/s × 400384 点下恰好落在 50% 位置；触发源/斜率/电平/位置命令语义已确认。
+- 智能时基：1 kHz 方波默认 25 MSa/s × 262144 点（10.49 ms），滚轮放大 4 档（可见窗口 5.74 ms）后自动重采为 100 MSa/s × 574464 点；AUTO 得到 100 MSa/s、约 8 ms、CH0 500 mV/div + offset 197。
 - FFT：默认 25 MSa/s × 262144 点（Hann、最高 262144 点）给出 1.00 kHz 基波和奇次谐波，分辨率 95.37 Hz。
 
 后续工作：
