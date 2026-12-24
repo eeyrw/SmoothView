@@ -16,7 +16,25 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
 
-constexpr uint64_t kAutoTimebaseMaxSamples = 1'000'000;
+float readableFontSize(float size) {
+    if (size <= 0.0f) {
+        return size;
+    }
+    if (size < 8.5f) {
+        return size + 1.4f;
+    }
+    if (size < 10.5f) {
+        return size + 1.5f;
+    }
+    if (size < 12.0f) {
+        return size + 1.3f;
+    }
+    if (size < 14.0f) {
+        return size + 1.0f;
+    }
+    return size;
+}
+
 constexpr uint64_t kAutoTimebaseDebounceNs = 250'000'000ULL;
 
 struct AutoTimebasePlan {
@@ -33,14 +51,31 @@ bool isSupportedSampleRate(uint64_t rate) {
     return false;
 }
 
-AutoTimebasePlan planAutoTimebase(double durationSeconds) {
+uint64_t autoTimebaseMaxSamples(uint8_t channelMask) {
+    return (channelMask == 0x01 || channelMask == 0x02)
+               ? kCaptureSingleMaxSamplesPerChannel
+               : kCaptureMaxSamplesPerChannel;
+}
+
+uint64_t autoTimebaseMaxRate(uint8_t channelMask) {
+    return (channelMask == 0x01 || channelMask == 0x02) ? 200'000'000ULL
+                                                         : 100'000'000ULL;
+}
+
+AutoTimebasePlan planAutoTimebase(double durationSeconds, uint8_t channelMask) {
     AutoTimebasePlan plan;
     const double duration = std::max(durationSeconds, 1e-9);
+    const uint64_t maxRate = autoTimebaseMaxRate(channelMask);
+    const uint64_t sampleLimit = autoTimebaseMaxSamples(channelMask);
     // Highest supported sample rate whose record still fits in hardware memory.
     // A tiny tolerance avoids dropping a rate step for a sub-1024-sample
     // alignment difference (for example 100 MSa/s × 10 ms = 1,000,000 pts).
-    const double maxSamples = static_cast<double>(kAutoTimebaseMaxSamples) * 1.001;
+    const double maxSamples = static_cast<double>(sampleLimit) * 1.001;
+    plan.sampleRateHz = kCaptureSampleRateChoicesHz[0];
     for (uint64_t rate : kCaptureSampleRateChoicesHz) {
+        if (rate > maxRate) {
+            break;
+        }
         if (static_cast<double>(rate) * duration <= maxSamples) {
             plan.sampleRateHz = rate;
         } else {
@@ -50,7 +85,7 @@ AutoTimebasePlan planAutoTimebase(double durationSeconds) {
     const double rawSamples = static_cast<double>(plan.sampleRateHz) * duration;
     uint64_t samples =
         static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
-    samples = std::clamp<uint64_t>(samples, 1024ULL, kAutoTimebaseMaxSamples);
+    samples = std::clamp<uint64_t>(samples, 1024ULL, sampleLimit);
     plan.samplesPerChannel = samples;
     return plan;
 }
@@ -356,6 +391,9 @@ AppDebugState App::debugState() const {
     state.spectrumValid = spectrum_.valid;
     state.peakFrequency = spectrum_.peakFrequency;
     state.peakDbv = spectrum_.peakDbv;
+    state.fftWindow = spectrumWindowName(fftWindow_);
+    state.fftAverage = fftAverage_;
+    state.fftSize = spectrum_.fftSize;
     state.triggerDragActive =
         dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition;
     return state;
@@ -365,7 +403,7 @@ int App::run() {
     const uint64_t started = SDL_GetTicksNS();
     startNs_ = started;
     previousFrameNs_ = started;
-    nextAcquireNs_ = started + 700'000'000ULL;
+    nextAcquireNs_ = started + 30'000'000ULL;
     lastAcquireNs_ = started;
 
     const bool screenshotMode = !options_.screenshotPath.empty();
@@ -499,11 +537,14 @@ void App::update(uint64_t nowNs) {
     if (running_ && capture_) {
         if (dragMode_ == DragMode::None && !mouseDown_) {
             if (nowNs >= nextAcquireNs_ && !isCaptureBusy()) {
+                // Back-to-back acquisition: the next frame starts immediately
+                // when the previous one is applied (hardware transfer rate is
+                // the only refresh limiter).
                 requestHardwareCapture();
-                nextAcquireNs_ = nowNs + 700'000'000ULL;
+                nextAcquireNs_ = nowNs;
             }
         } else {
-            nextAcquireNs_ = nowNs + 220'000'000ULL;
+            nextAcquireNs_ = nowNs + 80'000'000ULL;
         }
     } else if (forceRecapture_ && dragMode_ == DragMode::None && !mouseDown_) {
         if (!isCaptureBusy()) {
@@ -561,7 +602,7 @@ TextStyle App::sans(float size, Color color, FontWeight weight, HAlign hAlign,
     TextStyle style;
     style.face = FontFace::Sans;
     style.weight = weight;
-    style.size = size;
+    style.size = readableFontSize(size);
     style.color = color;
     style.hAlign = hAlign;
     style.vAlign = vAlign;
@@ -573,7 +614,7 @@ TextStyle App::mono(float size, Color color, FontWeight weight, HAlign hAlign,
     TextStyle style;
     style.face = FontFace::Mono;
     style.weight = weight;
-    style.size = size;
+    style.size = readableFontSize(size);
     style.color = color;
     style.hAlign = hAlign;
     style.vAlign = vAlign;
@@ -581,11 +622,18 @@ TextStyle App::mono(float size, Color color, FontWeight weight, HAlign hAlign,
 }
 
 float App::capsWidth(std::string_view text, float size, FontWeight weight, float spacing) const {
-    const TextStyle style = sans(size, theme::text, weight, HAlign::Left, VAlign::Top);
+    const float scaled = readableFontSize(size);
+    TextStyle style;
+    style.face = FontFace::Sans;
+    style.weight = weight;
+    style.size = scaled;
+    style.color = theme::text;
+    style.hAlign = HAlign::Left;
+    style.vAlign = VAlign::Top;
     float width = 0.0f;
     for (char c : text) {
         if (c == ' ') {
-            width += size * 0.34f;
+            width += scaled * 0.34f;
         } else {
             const char buffer[2] = {c, '\0'};
             width += backend_.measureText(std::string_view(buffer, 1), style).x;
@@ -599,6 +647,7 @@ float App::capsWidth(std::string_view text, float size, FontWeight weight, float
 
 void App::drawCaps(std::string_view text, float x, float y, float size, Color color,
                    FontWeight weight, HAlign hAlign, VAlign vAlign, float spacing) {
+    const float scaled = readableFontSize(size);
     const float total = capsWidth(text, size, weight, spacing);
     float cursor = x;
     if (hAlign == HAlign::Center) {
@@ -606,10 +655,17 @@ void App::drawCaps(std::string_view text, float x, float y, float size, Color co
     } else if (hAlign == HAlign::Right) {
         cursor -= total;
     }
-    const TextStyle style = sans(size, color, weight, HAlign::Left, vAlign);
+    TextStyle capStyle;
+    capStyle.face = FontFace::Sans;
+    capStyle.weight = weight;
+    capStyle.size = scaled;
+    capStyle.color = color;
+    capStyle.hAlign = HAlign::Left;
+    capStyle.vAlign = vAlign;
+    const TextStyle& style = capStyle;
     for (char c : text) {
         if (c == ' ') {
-            cursor += size * 0.34f + spacing;
+            cursor += scaled * 0.34f + spacing;
             continue;
         }
         if (c >= 'a' && c <= 'z') {
@@ -765,9 +821,25 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
         const std::string detail = formatSi(capture_->sampleRate, "Sa/s", 0) + "  \xC2\xB7  " +
                                    formatCount(capture_->sampleCount()) + "  \xC2\xB7  " +
                                    formatSi(capture_->duration(), "s", 1);
-        drawText(detail, sourceX, cy + 8.5f, mono(9.6f, theme::textMuted, FontWeight::Medium,
+        drawText(detail, sourceX, cy + 8.5f, mono(10.2f, theme::textMuted, FontWeight::Medium,
                                                   HAlign::Left, VAlign::Middle));
     }
+
+    // Hardware capture mode selector: dual channel or single-channel 2 Mpts.
+    const float acqLabelX = 590.0f;
+    const float acqChipY = cy - 11.0f;
+    drawCaps("ACQ", acqLabelX, cy + 0.5f, 8.4f, theme::textMuted, FontWeight::SemiBold,
+             HAlign::Left, VAlign::Middle, 1.0f);
+    const uint8_t currentMask = request_.channelMask ? request_.channelMask : 0x03u;
+    const Rect dualChip{acqLabelX + 34.0f, acqChipY, 40.0f, 22.0f};
+    const Rect ch0Chip{dualChip.right() + 4.0f, acqChipY, 44.0f, 22.0f};
+    const Rect ch1Chip{ch0Chip.right() + 4.0f, acqChipY, 44.0f, 22.0f};
+    drawChoiceChip(dualChip, "2CH", currentMask == 0x03u, Action::SetCaptureMode, 0x03,
+                   theme::accent);
+    drawChoiceChip(ch0Chip, "CH0", currentMask == 0x01u, Action::SetCaptureMode, 0x01,
+                   theme::accent);
+    drawChoiceChip(ch1Chip, "CH1", currentMask == 0x02u, Action::SetCaptureMode, 0x02,
+                   theme::accent);
 
     const Rect runRect{w - 20.0f - 88.0f, cy - 15.0f, 88.0f, 30.0f};
     const Rect singleRect{runRect.x - 8.0f - 82.0f, cy - 15.0f, 82.0f, 30.0f};
@@ -968,7 +1040,7 @@ void App::drawMathRow(const Layout& layout) {
     const float cy = area.centerY();
     drawCaps("MATH", area.x + 2.0f, cy, 8.8f, theme::textMuted, FontWeight::SemiBold,
              HAlign::Left, VAlign::Middle, 1.25f);
-    const float startX = area.x + 34.0f;
+    const float startX = area.x + 40.0f;
     const float chipH = 24.0f;
     const float gap = 4.0f;
     const MathOp ops[5] = {MathOp::Off, MathOp::Add, MathOp::Subtract, MathOp::Multiply,
@@ -1108,7 +1180,7 @@ void App::drawMeasurements(const Layout& layout) {
         values[0] = formatSi(spectrum_.peakFrequency, "Hz", 2);
         values[1] = formatDbValue(spectrum_.peakDbv, 1, true);
         values[2] = formatSi(spectrum_.resolutionHz, "Hz", 2);
-        values[3] = "Hann";
+        values[3] = spectrumWindowName(spectrum_.window);
         labels[0] = "PEAK FREQ";
         labels[1] = "PEAK LEVEL";
         labels[2] = "RESOLUTION";
@@ -1163,14 +1235,14 @@ void App::drawQuickControls(const Layout& layout) {
         const char* description;
     };
     const Row rows[] = {
-        {"WHEEL", "Zoom time / frequency axis"},
-        {"SHIFT + WHEEL", "Zoom voltage / dB axis"},
+        {"WHEEL", "Zoom time / frequency"},
+        {"SHIFT + WHEEL", "Zoom voltage / dB"},
         {"DRAG CANVAS", "Pan the active view"},
         {"DRAG TRACE", "Move selected channel"},
         {"DOUBLE-CLICK", "Reset view"},
-        {"A / AUTO", "Auto range sample rate, depth, V/div"},
+        {"A / AUTO", "Auto range time + voltage"},
         {"F", "Toggle FFT spectrum"},
-        {"SPACE / S", "Run / pause / single shot"},
+        {"SPACE / S", "Run / pause / single"},
         {"X / Y / R", "Fit X / fit Y / reset"},
         {"1-4 / ESC", "Select / deselect channel"},
     };
@@ -1732,11 +1804,76 @@ void App::drawFftPlot(const Layout& layout) {
                 drawText(label, bx + 7.0f, by + 10.5f, style);
             }
         }
+
+        // Secondary spectral peaks (for example harmonics): compact markers so
+        // the display is useful without needing a separate peak table.
+        int secondary = 0;
+        float lastLabelX = -1e9f;
+        float lastLabelY = -1e9f;
+        for (const SpectrumPeak& peak : spectrum_.peaks) {
+            if (secondary >= 3) {
+                break;
+            }
+            if (std::fabs(peak.frequencyHz - spectrum_.peakFrequency) <=
+                std::max(spectrum_.resolutionHz * 1.5, 1e-9)) {
+                continue;
+            }
+            if (peak.frequencyHz < vp.xMin || peak.frequencyHz > vp.xMax) {
+                continue;
+            }
+            const float px = static_cast<float>(vp.xForTime(peak.frequencyHz, plot));
+            const float py = static_cast<float>(vp.yForVoltage(peak.dbv, plot));
+            if (py < plot.y + 4.0f || py > plot.bottom() - 4.0f ||
+                px < plot.x + 6.0f || px > plot.right() - 6.0f) {
+                continue;
+            }
+            backend_.drawDashedLine({px, py + 4.0f}, {px, plot.bottom() - 2.0f},
+                                    color.withAlpha(0.14f), 1.0f, 3.0f, 5.0f);
+            backend_.fillCircle({px, py}, 3.0f, Color::fromHex(0x0A111D, 255));
+            backend_.strokeCircle({px, py}, 2.4f, color.withAlpha(0.84f), 1.25f);
+            const std::string label = formatSi(peak.frequencyHz, "Hz", 2);
+            const TextStyle style = mono(9.2f, color.withAlpha(0.88f), FontWeight::Medium,
+                                         HAlign::Left, VAlign::Middle);
+            const float textW = backend_.measureText(label, style).x;
+            float bx = px + 8.0f;
+            if (bx + textW + 10.0f > plot.right() - 6.0f) {
+                bx = px - 8.0f - textW - 10.0f;
+            }
+            float by = py - 17.0f;
+            if (by < plot.y + 6.0f) {
+                by = py + 6.0f;
+            }
+            if (std::fabs(bx - lastLabelX) < 34.0f &&
+                std::fabs(by - lastLabelY) < 16.0f) {
+                by = lastLabelY + 18.0f;
+                if (by + 17.0f > plot.bottom() - 4.0f) {
+                    continue;
+                }
+            }
+            lastLabelX = bx;
+            lastLabelY = by;
+            const Rect box{bx, by, textW + 10.0f, 17.0f};
+            backend_.fillRoundedRect(box, 2.5f, Color::fromHex(0x0B1421, 210));
+            drawText(label, bx + 5.0f, by + 8.5f, style);
+            ++secondary;
+        }
     } else {
         drawText("No spectrum data — select a channel with visible samples", plot.centerX(),
                  plot.centerY(),
                  sans(11.5f, theme::textMuted, FontWeight::Regular, HAlign::Center,
                       VAlign::Middle));
+    }
+
+    // FFT option chips: window function cycle and live spectrum averaging.
+    {
+        static const char* windowLabels[] = {"HANN", "HAMM", "BLACK", "RECT"};
+        const int windowIndex = std::clamp(static_cast<int>(fftWindow_), 0, 3);
+        const float chipH = 24.0f;
+        const Rect avgChip{plot.right() - 12.0f - 48.0f, plot.y + 10.0f, 48.0f, chipH};
+        const Rect winChip{avgChip.x - 6.0f - 64.0f, plot.y + 10.0f, 64.0f, chipH};
+        drawChoiceChip(winChip, windowLabels[windowIndex], false, Action::CycleFftWindow, 0,
+                       theme::accent);
+        drawChoiceChip(avgChip, "AVG", fftAverage_, Action::ToggleFftAverage, 0, theme::accent);
     }
     backend_.popClip();
     backend_.strokeRoundedRect(plot, 3.0f, theme::plotBorder, 1.0f);
@@ -1756,9 +1893,13 @@ void App::drawFftOverview(const Layout& layout) {
              box.x + 2.0f + labelW + 14.0f, hy,
              sans(10.2f, theme::textFaint, FontWeight::Regular, HAlign::Left, VAlign::Middle));
     if (spectrum_.valid) {
-        drawText("Hann  \xC2\xB7  " + std::to_string(spectrum_.usedSamples) + " pts  \xC2\xB7  bin " +
-                     formatSi(spectrum_.resolutionHz, "Hz", 2),
-                 box.right() - 2.0f, hy,
+        std::string info = std::string(spectrumWindowName(spectrum_.window));
+        if (fftAverage_) {
+            info += " \xC2\xB7 AVG";
+        }
+        info += "  \xC2\xB7  " + std::to_string(spectrum_.usedSamples) + " pts  \xC2\xB7  bin " +
+                formatSi(spectrum_.resolutionHz, "Hz", 2);
+        drawText(info, box.right() - 2.0f, hy,
                  mono(9.6f, theme::textMuted, FontWeight::Medium, HAlign::Right, VAlign::Middle));
     }
 
@@ -2253,7 +2394,7 @@ bool App::pollCaptureResult(uint64_t nowNs) {
         lastAcquireNs_ = nowNs;
         statsDirty_ = true;
         spectrumDirty_ = true;
-        nextAcquireNs_ = nowNs + 120'000'000ULL;
+        nextAcquireNs_ = nowNs;
         return true;
     }
     sourceError_ = error.empty() ? "capture failed" : error;
@@ -2371,7 +2512,20 @@ void App::recomputeSpectrum() {
         return;
     }
     const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
-    spectrum_ = computeSpectrum(channel, capture_->sampleRate, view_.xMin, view_.xMax, 262144);
+    SpectrumResult fresh = computeSpectrum(channel, capture_->sampleRate, view_.xMin, view_.xMax,
+                                           2'097'152, fftWindow_);
+    char contextBuffer[256];
+    std::snprintf(contextBuffer, sizeof(contextBuffer), "%s|%d|%.0f|%.9g|%.9g",
+                  channel.name.c_str(), static_cast<int>(fftWindow_), capture_->sampleRate,
+                  view_.xMin, view_.xMax);
+    const std::string context = contextBuffer;
+    if (fftAverage_ && fresh.valid && context == spectrumContext_ &&
+        averageSpectrum(spectrum_, fresh, 0.25)) {
+        // spectrum_ now holds the power-averaged result.
+    } else {
+        spectrum_ = std::move(fresh);
+        spectrumContext_ = context;
+    }
     if (spectrum_.valid && fftAutoView_) {
         const double nyquist = capture_->sampleRate * 0.5;
         double span = std::max(20.0 * spectrum_.peakFrequency, 20.0 * spectrum_.resolutionHz);
@@ -2516,6 +2670,32 @@ void App::scheduleAutoTimebase() {
     autoTimebaseDeadlineNs_ = SDL_GetTicksNS() + kAutoTimebaseDebounceNs;
 }
 
+void App::setCaptureMode(uint8_t mask) {
+    if (!capture_ || !captureSource_) {
+        return;
+    }
+    if (mask != 0x01 && mask != 0x02 && mask != 0x03) {
+        return;
+    }
+    if (request_.channelMask == mask) {
+        return;
+    }
+    request_.channelMask = mask;
+    // Selecting single-channel mode doubles the available 2 Mpts record memory
+    // and allows up to 200 MSa/s; dual mode returns to 1 Mpts/ch and 100 MSa/s.
+    const double span = std::max(view_.spanX(), 1e-9);
+    const AutoTimebasePlan plan = planAutoTimebase(span, mask);
+    request_.sampleRateHz = plan.sampleRateHz;
+    request_.samplesPerChannel = plan.samplesPerChannel;
+    autoTimebasePending_ = false;
+    autoTimebaseDeadlineNs_ = 0;
+    markConfigChanged(true);
+    pendingAutoFitVersion_ = configVersion_;
+    pendingAutoFit_ = true;
+    fftAutoView_ = true;
+    spectrumDirty_ = true;
+}
+
 void App::applyAutoTimebase() {
     autoTimebasePending_ = false;
     autoTimebaseDeadlineNs_ = 0;
@@ -2529,7 +2709,9 @@ void App::applyAutoTimebase() {
 
     // 1) Pick the highest rate that fits the current visible window into the
     //    hardware record memory.
-    const AutoTimebasePlan feasible = planAutoTimebase(span);
+    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+    const uint64_t sampleLimit = autoTimebaseMaxSamples(mask);
+    const AutoTimebasePlan feasible = planAutoTimebase(span, mask);
     // 2) Keep the timebase monotonic: zooming in can raise the sample rate
     //    (more detail), while zooming out only lowers it when the longer record
     //    no longer fits memory at the current rate.
@@ -2549,8 +2731,7 @@ void App::applyAutoTimebase() {
     const double rawSamples = static_cast<double>(desiredRate) * span;
     uint64_t targetSamples =
         static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
-    targetSamples = std::clamp<uint64_t>(targetSamples, 1024ULL,
-                                         kAutoTimebaseMaxSamples);
+    targetSamples = std::clamp<uint64_t>(targetSamples, 1024ULL, sampleLimit);
 
     if (desiredRate == request_.sampleRateHz) {
         if (!needLongerRecord || targetSamples <= request_.samplesPerChannel) {
@@ -2609,7 +2790,8 @@ void App::autoSet() {
     constexpr double kTargetCycles = 8.0;
     double targetDuration = frequency > 0.0 ? kTargetCycles / frequency : oldDuration;
     targetDuration = std::clamp(targetDuration, 10e-6, 2.0);
-    const AutoTimebasePlan plan = planAutoTimebase(targetDuration);
+    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+    const AutoTimebasePlan plan = planAutoTimebase(targetDuration, mask);
 
     CaptureRequest next = request_;
     next.sampleRateHz = plan.sampleRateHz;
@@ -2621,9 +2803,15 @@ void App::autoSet() {
     // 8-bit converter's range instead of only zooming the drawn trace.
     constexpr double kScreenDivs = 8.0; // leave one division of headroom
     constexpr double kMaxCenterDivs = 4.3;
-    for (int ch = 0; ch < 2 && static_cast<size_t>(ch) < capture_->channels.size(); ++ch) {
-        const Channel& channel = capture_->channels[static_cast<size_t>(ch)];
-        if (!channel.enabled || channel.samples.empty()) {
+    for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
+        const Channel& channel = capture_->channels[static_cast<size_t>(i)];
+        int ch = -1;
+        if (channel.name == "CH0") {
+            ch = 0;
+        } else if (channel.name == "CH1") {
+            ch = 1;
+        }
+        if (ch < 0 || !channel.enabled || channel.samples.empty()) {
             continue;
         }
         const Measurements m = measureVisible(channel, oldRate, 0.0, oldDuration);
@@ -3155,6 +3343,24 @@ void App::activateTarget(const HitTarget& target) {
     case Action::ToggleFft:
         toggleFftMode();
         break;
+    case Action::CycleFftWindow:
+        fftWindow_ = static_cast<SpectrumWindow>(
+            (static_cast<int>(fftWindow_) + 1) %
+            (static_cast<int>(SpectrumWindow::Rectangular) + 1));
+        spectrumContext_.clear();
+        spectrumDirty_ = true;
+        if (plotMode_ == PlotMode::Fft) {
+            fftAutoView_ = false;
+        }
+        break;
+    case Action::ToggleFftAverage:
+        fftAverage_ = !fftAverage_;
+        spectrumContext_.clear();
+        spectrumDirty_ = true;
+        if (plotMode_ == PlotMode::Fft) {
+            fftAutoView_ = false;
+        }
+        break;
     case Action::SelectChannel:
         if (capture_ && target.channel >= 0 &&
             static_cast<size_t>(target.channel) < capture_->channels.size()) {
@@ -3182,6 +3388,11 @@ void App::activateTarget(const HitTarget& target) {
             request_.channels[target.channel].acCoupling =
                 !request_.channels[target.channel].acCoupling;
             markConfigChanged(true);
+        }
+        break;
+    case Action::SetCaptureMode:
+        if (target.channel == 0x01 || target.channel == 0x02 || target.channel == 0x03) {
+            setCaptureMode(static_cast<uint8_t>(target.channel));
         }
         break;
     case Action::SetMathOp:
@@ -3615,6 +3826,20 @@ void App::handleKeyDown(const SDL_KeyboardEvent& event) {
     case 'f':
     case 'F':
         toggleFftMode();
+        break;
+    case 'w':
+    case 'W':
+        if (plotMode_ == PlotMode::Fft) {
+            target.action = Action::CycleFftWindow;
+            activateTarget(target);
+        }
+        break;
+    case 'v':
+    case 'V':
+        if (plotMode_ == PlotMode::Fft) {
+            target.action = Action::ToggleFftAverage;
+            activateTarget(target);
+        }
         break;
     case SDLK_ESCAPE:
         selected_ = -1;

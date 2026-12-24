@@ -202,8 +202,36 @@ void testDscopeProtocol() {
     CHECK(decodedSampleCount(meta, limitSamples, 2) == 65536u);
     CHECK(decodedSampleCount(meta, 1000, 2) == 1000u);
 
+    // Single-channel layout: metadata starts after one byte per sample and
+    // decoded samples double vlen.
+    CHECK(metadataByteOffset(actualSamples, 1) == actualSamples);
+    std::vector<uint8_t> single(base, 0);
+    const size_t singleBase = actualSamples;
+    auto put16s = [&](size_t offset, uint16_t value) {
+        single[offset] = static_cast<uint8_t>(value & 0xFF);
+        single[offset + 1] = static_cast<uint8_t>(value >> 8);
+    };
+    auto put32s = [&](size_t offset, uint32_t value) {
+        single[offset] = static_cast<uint8_t>(value & 0xFF);
+        single[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFF);
+        single[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFF);
+        single[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFF);
+    };
+    put16s(singleBase + 0, kDsoPacketId);
+    put32s(singleBase + 4, static_cast<uint32_t>(actualSamples / 2) | 0x40000000u);
+    put32s(singleBase + 8, 200u);
+    single[singleBase + 102] = 128;
+    single[singleBase + 166] = 128;
+    const DsoMetadata singleMeta =
+        parseMetadata(single.data(), single.size(), actualSamples, 1);
+    CHECK(singleMeta.valid);
+    CHECK(singleMeta.sampleDivider == 200u);
+    CHECK(singleMeta.hwOffset0 == 128 && singleMeta.hwOffset1 == 128);
+    CHECK(decodedSampleCount(singleMeta, 2'000'000, 1) == 65536u);
+
     // Truncated buffer and wrong packet id must both be rejected.
     CHECK(!parseMetadata(buffer.data(), base + 100, actualSamples, 2).valid);
+    CHECK(!parseMetadata(single.data(), singleBase + 100, actualSamples, 1).valid);
     put16(base + 0, 0x1234);
     CHECK(!parseMetadata(buffer.data(), buffer.size(), actualSamples, 2).valid);
 }
@@ -293,6 +321,54 @@ void testMathAndSpectrum() {
     SpectrumResult shortSpec = computeSpectrum(tiny, fs, 0.0, 63.0 / fs);
     CHECK(shortSpec.valid);
     CHECK(shortSpec.fftSize == 256u);
+
+    // Window selection, strongest-peak list, and power averaging.
+    Channel twoTone;
+    twoTone.samples.resize(8192);
+    for (size_t i = 0; i < twoTone.samples.size(); ++i) {
+        const double t = static_cast<double>(i) / 8192.0;
+        twoTone.samples[i] = static_cast<float>(
+            std::sin(2.0 * 3.14159265358979323846 * 1000.0 * t) +
+            0.5 * std::sin(2.0 * 3.14159265358979323846 * 3000.0 * t));
+    }
+    SpectrumResult hann = computeSpectrum(twoTone, 8192.0, 0.0, 8191.0 / 8192.0, 8192,
+                                          SpectrumWindow::Hann);
+    CHECK(hann.valid && hann.fftSize == 8192u && hann.usedSamples == 8192u);
+    CHECK(hann.window == SpectrumWindow::Hann);
+    CHECK(hann.peaks.size() >= 2);
+    if (hann.peaks.size() >= 2) {
+        CHECK_NEAR(hann.peaks[0].frequencyHz, 1000.0, 5.0);
+        CHECK_NEAR(hann.peaks[1].frequencyHz, 3000.0, 5.0);
+    }
+    SpectrumResult hamming = computeSpectrum(twoTone, 8192.0, 0.0, 8191.0 / 8192.0, 8192,
+                                             SpectrumWindow::Hamming);
+    CHECK(hamming.valid && hamming.window == SpectrumWindow::Hamming);
+    CHECK_NEAR(hamming.peakFrequency, 1000.0, 5.0);
+    CHECK(std::abs(hamming.peakDbv - hann.peakDbv) < 1.0);
+    CHECK(std::string(spectrumWindowName(SpectrumWindow::Blackman)) == "Blackman");
+
+    SpectrumResult averaged = hann;
+    CHECK(averageSpectrum(averaged, hann, 0.5));
+    CHECK(averaged.valid && averaged.fftSize == hann.fftSize);
+    CHECK_NEAR(averaged.peakFrequency, 1000.0, 5.0);
+    CHECK_NEAR(averaged.peakDbv, hann.peakDbv, 0.05);
+    SpectrumResult incompatible = hamming;
+    CHECK(!averageSpectrum(incompatible, hann, 0.5));
+
+    // Non-power-of-two visible slice stays valid with all/most samples used.
+    Channel nonPow2;
+    nonPow2.samples.resize(1000);
+    constexpr double kPi2 = 3.14159265358979323846;
+    for (size_t i = 0; i < nonPow2.samples.size(); ++i) {
+        nonPow2.samples[i] =
+            static_cast<float>(std::sin(2.0 * kPi2 * 125.0 * static_cast<double>(i) / 8000.0));
+    }
+    SpectrumResult nonPow = computeSpectrum(nonPow2, 8000.0, 0.0, 999.0 / 8000.0, 8192,
+                                            SpectrumWindow::Hann);
+    CHECK(nonPow.valid);
+    CHECK(nonPow.fftSize >= 512u);
+    CHECK(nonPow.usedSamples >= 512u);
+    CHECK_NEAR(nonPow.peakFrequency, 125.0, 4.0);
 }
 
 void testTriggerAndCouplingCommands() {
@@ -301,6 +377,17 @@ void testTriggerAndCouplingCommands() {
     CHECK(makeCouplingCommand(0, true) == 0x0E00ULL);
     CHECK(makeCouplingCommand(1, false) == 0x0F80ULL);
     CHECK(makeCouplingCommand(1, true) == 0x0E80ULL);
+    CHECK(makeCouplingCommand(0, false, true, true) == 0x1700ULL);
+    CHECK(makeCouplingCommand(0, true, true, true) == 0x1600ULL);
+    CHECK(makeCouplingCommand(1, false, true, true) == 0x1780ULL);
+    CHECK(makeCouplingCommand(0, false, true, false) == 0x1B00ULL);
+    CHECK(makeCouplingCommand(1, true, true, false) == 0x1A80ULL);
+    CHECK(computeSampleDivider(200'000'000, 100'000'000, 1) == 2u);
+    CHECK(computeSampleDivider(200'000'000, 200'000'000, 1) == 1u);
+    CHECK_NEAR(combCompensateForOffset(128, 22, 1), 0.0, 1e-12);
+    CHECK_NEAR(combCompensateForOffset(180, 22, 2), 0.0, 1e-12);
+    CHECK(combCompensateForOffset(180, 22, 1) > 0.0);
+    CHECK(combCompensateForOffset(60, 22, 1) < 0.0);
 
     CHECK(triggerCodeForVoltage(0.0, 1000) == 128u);
     CHECK(triggerCodeForVoltage(1.5, 1000) == 93u);

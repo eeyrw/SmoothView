@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.4.1
+    VERSION 0.5.0
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 
@@ -52,6 +52,19 @@ if(NOT SMOOTHVIEW_LIBUSB_FOUND)
     message(STATUS "SmoothView: libusb-1.0 not found; DSCope USB source and dscope_probe are disabled")
 endif()
 
+set(SMOOTHVIEW_FFTW3_FOUND OFF)
+if(PkgConfig_FOUND)
+    pkg_check_modules(FFTW3F QUIET IMPORTED_TARGET fftw3f)
+    if(FFTW3F_FOUND)
+        set(SMOOTHVIEW_FFTW3_FOUND ON)
+    endif()
+endif()
+if(SMOOTHVIEW_FFTW3_FOUND)
+    message(STATUS "SmoothView: FFT acceleration enabled (FFTW3 float)")
+else()
+    message(STATUS "SmoothView: FFTW3 float not found; using built-in radix-2 FFT")
+endif()
+
 add_library(smoothview_core STATIC
     src/waveform/Waveform.cpp
     src/waveform/Analysis.cpp
@@ -64,6 +77,10 @@ target_include_directories(smoothview_core
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_compile_features(smoothview_core PUBLIC cxx_std_20)
+if(SMOOTHVIEW_FFTW3_FOUND)
+    target_compile_definitions(smoothview_core PRIVATE SMOOTHVIEW_HAVE_FFTW3=1)
+    target_link_libraries(smoothview_core PUBLIC PkgConfig::FFTW3F)
+endif()
 
 add_library(smoothview_render STATIC
     src/render/sdl/SdlRenderBackend.cpp

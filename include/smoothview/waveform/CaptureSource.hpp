@@ -38,6 +38,9 @@ struct CaptureRequest {
     uint16_t vdivMv = 1000;
     uint64_t sampleRateHz = 1'000'000;
     uint64_t samplesPerChannel = 8192;
+    /// Hardware channel mask: bit0 = CH0, bit1 = CH1. 0x03 is dual channel;
+    /// 0x01 / 0x02 selects single-channel mode with 2 Mpts record memory.
+    uint8_t channelMask = 0x03;
     ChannelSettings channels[2];
     TriggerSettings trigger;
 };
@@ -49,9 +52,11 @@ inline constexpr uint16_t kCaptureVdivChoicesMv[] = {10,   20,   50,   100,
 inline constexpr uint64_t kCaptureSampleRateChoicesHz[] = {
     10'000,   20'000,   50'000,    100'000,  200'000,  500'000,  1'000'000,
     2'000'000, 4'000'000, 5'000'000, 10'000'000, 20'000'000, 25'000'000,
-    50'000'000, 100'000'000};
+    50'000'000, 100'000'000, 200'000'000};
 /// Maximum record length per channel in two-channel DSO mode (2 Mpts shared).
 inline constexpr uint64_t kCaptureMaxSamplesPerChannel = 1'000'000;
+/// Maximum record length in single-channel mode (full 2 Mpts memory).
+inline constexpr uint64_t kCaptureSingleMaxSamplesPerChannel = 2'000'000;
 
 /// A source that can produce complete captures on demand.
 ///

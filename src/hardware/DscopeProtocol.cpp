@@ -54,8 +54,25 @@ uint64_t makeOffsetCommand(int channel, uint16_t offset, uint16_t vposTrans, uin
     return 0x10ULL + (static_cast<uint64_t>(channel) << 7) + (dsoOffset << 8);
 }
 
-uint64_t makeCouplingCommand(int channel, bool acCoupling) {
-    return 0x0E00ULL + (static_cast<uint64_t>(channel) << 7) + (acCoupling ? 0ULL : 0x100ULL);
+uint64_t makeCouplingCommand(int channel, bool acCoupling, bool singleChannel,
+                             bool activeChannel0) {
+    uint64_t base = 0x0E00ULL;
+    if (singleChannel) {
+        base = activeChannel0 ? 0x1600ULL : 0x1A00ULL;
+    }
+    return base + (static_cast<uint64_t>(channel) << 7) + (acCoupling ? 0ULL : 0x100ULL);
+}
+
+double combCompensateForOffset(uint16_t offset, uint8_t combComp, int enabledChannels) {
+    if (combComp == 0 || enabledChannels != 1) {
+        return 0.0;
+    }
+    const double combOff =
+        2.0 / (std::pow(10.0, 24.0 * static_cast<double>(combComp) / 20.0 / 4096.0) - 1.0);
+    if (!(std::fabs(combOff) > 1e-12)) {
+        return 0.0;
+    }
+    return (static_cast<double>(offset) - 128.0) / combOff;
 }
 
 uint8_t triggerCodeForVoltage(double levelVolts, uint16_t vdivMv, uint16_t zeroCode,
@@ -115,7 +132,9 @@ DsoMetadata parseMetadata(const uint8_t* buffer, size_t length, uint64_t actualS
         return metadata;
     }
     const size_t base = metadataByteOffset(actualSamples, enabledChannels);
-    const size_t required = base + (enabledChannels == 2 ? 170u : 120u);
+    // The status block carries measurement slots for both physical channels
+    // even when only one channel is captured.
+    const size_t required = base + 170u;
     if (length < required) {
         return metadata;
     }
@@ -135,11 +154,9 @@ DsoMetadata parseMetadata(const uint8_t* buffer, size_t length, uint64_t actualS
     metadata.ch0Max = m[66];
     metadata.ch0Min = m[67];
     metadata.hwOffset0 = m[102];
-    if (enabledChannels == 2) {
-        metadata.ch1Max = m[130];
-        metadata.ch1Min = m[131];
-        metadata.hwOffset1 = m[166];
-    }
+    metadata.ch1Max = m[130];
+    metadata.ch1Min = m[131];
+    metadata.hwOffset1 = m[166];
     metadata.valid = metadata.packetId == kDsoPacketId && metadata.vlen != 0;
     return metadata;
 }

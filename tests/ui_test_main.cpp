@@ -109,17 +109,20 @@ public:
     std::string name() const override { return "Fake hardware"; }
 
     std::shared_ptr<sv::Capture> makeCapture() {
-        return makeCaptureWith(1'000'000, 8192);
+        return makeCaptureWith(1'000'000, 8192, 0x03);
     }
 
-    std::shared_ptr<sv::Capture> makeCaptureWith(uint64_t rate, uint64_t count) {
+    std::shared_ptr<sv::Capture> makeCaptureWith(uint64_t rate, uint64_t count,
+                                                 uint8_t mask = 0x03) {
         auto capture = std::make_shared<sv::Capture>();
         capture->id = nextId++;
         capture->sourceName = "Fake hardware";
         capture->sampleRate = static_cast<double>(rate);
-        capture->channels.resize(2);
         for (int ch = 0; ch < 2; ++ch) {
-            sv::Channel& channel = capture->channels[static_cast<size_t>(ch)];
+            if (!(mask & (1u << ch))) {
+                continue;
+            }
+            sv::Channel channel;
             channel.name = "CH" + std::to_string(ch);
             channel.subtitle = "Fake input " + std::to_string(ch);
             channel.color = ch == 0 ? sv::Color::fromHex(0x4DD9FF) : sv::Color::fromHex(0xFFB454);
@@ -129,6 +132,7 @@ public:
                     static_cast<double>(i) / static_cast<double>(rate) * 2000.0, 1.0);
                 channel.samples[i] = ch == 0 ? static_cast<float>(phase < 0.5 ? 2.0 : 0.0) : 0.1f;
             }
+            capture->channels.push_back(std::move(channel));
         }
         return capture;
     }
@@ -145,8 +149,10 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(acquireDelayMs));
         }
         ++acquireCount;
-        return makeCaptureWith(request.sampleRateHz ? request.sampleRateHz : 1'000'000ULL,
-                               request.samplesPerChannel ? request.samplesPerChannel : 8192ULL);
+        return makeCaptureWith(
+            request.sampleRateHz ? request.sampleRateHz : 1'000'000ULL,
+            request.samplesPerChannel ? request.samplesPerChannel : 8192ULL,
+            request.channelMask ? request.channelMask : 0x03);
     }
 
     sv::CaptureRequest lastRequestSnapshot() {
@@ -757,6 +763,63 @@ void testFeatureControlsAndFft() {
         CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
         CHECK_NEAR(r.state.view.xMax,
                    static_cast<double>(expectedSamples) / 100'000'000.0, 1e-9);
+    }
+
+    // Single-channel 2 Mpts mode: clicking CH0 in the top bar switches the
+    // hardware request to mask 0x01, allowing 200 MSa/s and deeper memory.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 5;
+        click(options.scheduledInputs, 1, 686.0f, 29.0f); // CH0 mode chip
+        const ScenarioResult r = runScenario("26_single_channel_mode", std::move(options));
+        CHECK(r.state.request.channelMask == 0x01u);
+        CHECK(r.state.request.sampleRateHz == 200'000'000ULL);
+        CHECK(r.state.request.samplesPerChannel == 1'638'400ULL);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channelMask == 0x01u);
+        CHECK(applied.sampleRateHz == 200'000'000ULL);
+        CHECK(applied.samplesPerChannel == 1'638'400ULL);
+        CHECK(r.state.channelNames.size() == 1);
+        CHECK(r.state.channelNames.size() == 1 && r.state.channelNames[0] == "CH0");
+        CHECK_NEAR(r.state.sampleRate, 200'000'000.0, 1.0);
+    }
+
+    // Live acquisition runs back-to-back instead of waiting 700 ms between
+    // frames. The paced run must deliver multiple captures in 140 ms.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->acquireDelayMs = 10;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        options.screenshotDelayMs = 140;
+        click(options.scheduledInputs, 1, 1436.0f, 29.0f); // Run
+        const ScenarioResult r = runScenario("27_live_refresh", std::move(options));
+        CHECK(r.state.running);
+        CHECK(fake->acquireCount.load() >= 2);
+    }
+
+    // FFT display controls: AVG chip and window cycle chip inside the plot.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 5;
+        click(options.scheduledInputs, 1, 1275.0f, 94.0f); // FFT header button
+        click(options.scheduledInputs, 2, 1370.0f, 140.0f); // AVG chip
+        click(options.scheduledInputs, 3, 1308.0f, 140.0f); // window chip -> Hamming
+        const ScenarioResult r = runScenario("28_fft_options", std::move(options));
+        CHECK(r.state.fftMode);
+        CHECK(r.state.fftAverage);
+        CHECK(r.state.fftWindow == "Hamming");
+        CHECK(r.state.fftSize == 8192u);
+        CHECK(r.state.spectrumValid);
+        CHECK_NEAR(r.state.peakFrequency, 2000.0, 40.0);
     }
 }
 

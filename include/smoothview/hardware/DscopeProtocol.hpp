@@ -203,9 +203,14 @@ uint64_t computeOffsetLow(uint16_t offset, uint16_t vposTrans = kDefaultVposTran
 uint64_t makeOffsetCommand(int channel, uint16_t offset, uint16_t vposTrans = kDefaultVposTrans,
                            uint16_t preoff = kDefaultPreoff, double combCompensate = 0.0);
 
-/// DSO channel enable/coupling command (two-channel mode): DC sets bit 8,
-/// AC leaves it clear.
-uint64_t makeCouplingCommand(int channel, bool acCoupling);
+/// DSO channel enable/coupling command. Dual channel uses base 0x0E00;
+/// single-channel mode uses 0x1600 (CH0 path) or 0x1A00 (CH1 path).
+/// DC sets bit 8, AC leaves it clear.
+uint64_t makeCouplingCommand(int channel, bool acCoupling, bool singleChannel = false,
+                             bool activeChannel0 = true);
+
+/// Offset compensation used by the single-channel combined path.
+double combCompensateForOffset(uint16_t offset, uint8_t combComp, int enabledChannels);
 
 /// Trigger value code for a voltage level relative to the configured zero code.
 uint8_t triggerCodeForVoltage(double levelVolts, uint16_t vdivMv,

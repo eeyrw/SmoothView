@@ -63,6 +63,9 @@ struct AppDebugState {
     double peakFrequency = 0.0;
     double peakDbv = 0.0;
     bool triggerDragActive = false;
+    std::string fftWindow;
+    bool fftAverage = false;
+    size_t fftSize = 0;
 };
 
 class App {
@@ -101,9 +104,12 @@ private:
         AutoSet,
         ResetView,
         ToggleFft,
+        CycleFftWindow,
+        ToggleFftAverage,
         SelectChannel,
         ToggleChannel,
         ToggleCoupling,
+        SetCaptureMode,
         SetMathOp,
         SetTriggerSource,
         SetTriggerSlope,
@@ -236,6 +242,7 @@ private:
     void autoSet();
     void scheduleAutoTimebase();
     void applyAutoTimebase();
+    void setCaptureMode(uint8_t mask);
     void fitX();
     void fitY(bool visibleOnly);
     void resetView();
@@ -304,6 +311,9 @@ private:
     Viewport fftView_{-1.0, 1.0, -150.0, 10.0};
     bool spectrumDirty_ = true;
     bool fftAutoView_ = true;
+    SpectrumWindow fftWindow_ = SpectrumWindow::Hann;
+    bool fftAverage_ = false;
+    std::string spectrumContext_;
 
     // Trigger drag overlay hit boxes (rebuilt every frame)
     Rect triggerLevelHit_;

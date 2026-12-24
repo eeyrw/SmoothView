@@ -36,6 +36,7 @@ struct FrontendConfig {
     uint16_t preoff = kDefaultPreoff;
     uint16_t vposTrans = kDefaultVposTrans;
     uint32_t vgain = 0;
+    uint8_t combComp = 22;
     bool fromEeprom = false;
 };
 
@@ -79,6 +80,8 @@ struct DscopeSource::Impl {
     uint64_t limitSamples = 0;
     size_t bufferSize = 0;
     double actualSampleRate = 0.0;
+    uint8_t channelMask = 0x03;
+    int enabledChannels = kChannels;
     uint16_t currentVdiv[kChannels] = {1000, 1000};
     uint16_t currentOffset[kChannels] = {kDefaultOffset, kDefaultOffset};
     uint32_t captureCounter = 2000;
@@ -288,6 +291,7 @@ struct DscopeSource::Impl {
                 fe.preoff = kDefaultPreoff;
                 fe.vposTrans = kDefaultVposTrans;
                 fe.vgain = kU2P20VgaTable[i].vgain;
+                fe.combComp = 22;
                 fe.fromEeprom = false;
             }
             const uint16_t zeroAddr =
@@ -309,6 +313,7 @@ struct DscopeSource::Impl {
             if (vposTrans == 0) {
                 continue;
             }
+            const uint8_t combComp = zeroInfo[21];
             for (int i = 0; i < kVdivCount; ++i) {
                 const uint16_t preoff = readLe16(zeroInfo + 1 + 2 * i);
                 const uint32_t vgain = static_cast<uint32_t>(readLe16(vgaInfo + 1 + 2 * i)) << 8;
@@ -319,6 +324,7 @@ struct DscopeSource::Impl {
                 fe.preoff = preoff;
                 fe.vposTrans = vposTrans;
                 fe.vgain = vgain;
+                fe.combComp = combComp;
                 fe.fromEeprom = true;
                 anyEeprom = true;
             }
@@ -332,15 +338,26 @@ struct DscopeSource::Impl {
     }
 
     bool prepareSettings(const CaptureRequest& request, std::string& error) {
+        const uint8_t mask = static_cast<uint8_t>(request.channelMask & 0x03u);
+        if (mask != 0x01 && mask != 0x02 && mask != 0x03) {
+            error = "invalid channel mask (expected 2CH, CH0 or CH1)";
+            return false;
+        }
+        channelMask = mask;
+        enabledChannels = ((mask & 1u) ? 1 : 0) + ((mask & 2u) ? 1 : 0);
+        const bool single = enabledChannels == 1;
+        const uint64_t maxRate = single ? 200'000'000ULL : 100'000'000ULL;
         uint64_t rate = request.sampleRateHz ? request.sampleRateHz : config.sampleRateHz;
-        if (rate < 10'000 || rate > 100'000'000) {
+        if (rate < 10'000 || rate > maxRate) {
             error = "unsupported sample rate " + std::to_string(rate) + " Hz";
             return false;
         }
+        const uint64_t maxSamples = single ? kCaptureSingleMaxSamplesPerChannel
+                                           : kCaptureMaxSamplesPerChannel;
         uint64_t samples = request.samplesPerChannel ? request.samplesPerChannel
                                                      : config.samplesPerChannel;
-        if (samples > kCaptureMaxSamplesPerChannel) {
-            samples = kCaptureMaxSamplesPerChannel;
+        if (samples > maxSamples) {
+            samples = maxSamples;
         }
         if (samples < 1024) {
             samples = 1024;
@@ -357,7 +374,7 @@ struct DscopeSource::Impl {
             currentOffset[ch] = clampOffsetCode(request.channels[ch].offsetCode);
         }
         divider = computeSampleDivider(static_cast<uint64_t>(kDsoModeMaxSampleRateHz), rate,
-                                       kChannels);
+                                       enabledChannels);
         if (divider == 0) {
             error = "invalid sample rate";
             return false;
@@ -365,9 +382,10 @@ struct DscopeSource::Impl {
         limitSamples = samples;
         actualSamples = (samples + 1023ULL) & ~1023ULL;
         actualSampleRate = static_cast<double>(kDsoModeMaxSampleRateHz) /
-                           static_cast<double>(divider) / static_cast<double>(kChannels);
-        bufferSize = static_cast<size_t>(
-            alignUp(actualSamples * 2 + kUsb2HeaderSize, 512));
+                           static_cast<double>(divider) /
+                           static_cast<double>(enabledChannels);
+        bufferSize = static_cast<size_t>(alignUp(
+            actualSamples * static_cast<uint64_t>(enabledChannels) + kUsb2HeaderSize, 512));
         return true;
     }
 
@@ -392,18 +410,35 @@ struct DscopeSource::Impl {
             error = "failed to clear CTR0";
             return false;
         }
-        if (!run(0xA5A5A500ULL, "sync")) {
-            return false;
-        }
-        for (int ch = 0; ch < kChannels; ++ch) {
-            // Two-channel mode; AC leaves coupling bit 8 clear, DC sets it.
-            const bool ac = request.channels[ch].acCoupling;
-            if (!run(makeCouplingCommand(ch, ac), ac ? "AC coupling" : "DC coupling")) {
+        {
+            const uint8_t combMode = enabledChannels == 1
+                                         ? (((channelMask & 0x01u) != 0) ? 0x0D : 0x0E)
+                                         : 0x03;
+            if (ctlWrite(CtlDest::I2cReg, 0x6E, &combMode, 1) < 0) {
+                error = "failed to configure COMB mode";
                 return false;
             }
         }
-        if (!writeByte(CtlDest::DsoEn0, kCh0Enable) || !writeByte(CtlDest::DsoEn1, kCh1Enable)) {
-            error = "failed to enable analog channels";
+        if (!run(0xA5A5A500ULL, "sync")) {
+            return false;
+        }
+        const bool single = enabledChannels == 1;
+        const bool activeChannel0 = (channelMask & 0x01u) != 0;
+        for (int ch = 0; ch < kChannels; ++ch) {
+            // Dual channel uses 0x0E00; single channel routes the active ADC
+            // path through 0x1600 (CH0) or 0x1A00 (CH1). AC clears bit 8.
+            const bool ac = request.channels[ch].acCoupling;
+            if (!run(makeCouplingCommand(ch, ac, single, activeChannel0),
+                     ac ? "AC coupling" : "DC coupling")) {
+                return false;
+            }
+        }
+        const uint8_t en0 = (channelMask & 0x01u) ? kCh0Enable
+                                                  : static_cast<uint8_t>(~kCh0Enable);
+        const uint8_t en1 = (channelMask & 0x02u) ? kCh1Enable
+                                                  : static_cast<uint8_t>(~kCh1Enable);
+        if (!writeByte(CtlDest::DsoEn0, en0) || !writeByte(CtlDest::DsoEn1, en1)) {
+            error = "failed to configure analog channel enables";
             return false;
         }
         for (int ch = 0; ch < kChannels; ++ch) {
@@ -412,8 +447,14 @@ struct DscopeSource::Impl {
                 error = "unsupported vertical scale for DSCope U2P20";
                 return false;
             }
-            if (!run(0x08ULL + (static_cast<uint64_t>(ch) << 7) + fe.vgain, "vdiv") ||
-                !run(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff),
+            uint64_t vgain = fe.vgain;
+            if (single && fe.combComp != 0) {
+                vgain += static_cast<uint64_t>(fe.combComp) << 8;
+            }
+            const double comb =
+                combCompensateForOffset(currentOffset[ch], fe.combComp, enabledChannels);
+            if (!run(0x08ULL + (static_cast<uint64_t>(ch) << 7) + vgain, "vdiv") ||
+                !run(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff, comb),
                      "offset")) {
                 return false;
             }
@@ -423,8 +464,8 @@ struct DscopeSource::Impl {
         }
 
         const TriggerSettings& trigger = request.trigger;
-        const uint32_t triggerHpos =
-            computeTriggerHpos(trigger.positionPercent, kChannels, limitSamples);
+        const uint32_t triggerHpos = computeTriggerHpos(
+            trigger.positionPercent, enabledChannels, limitSamples);
         const uint8_t triggerCode[kChannels] = {
             triggerCodeForVoltage(trigger.levelVolts, currentVdiv[0], currentOffset[0]),
             triggerCodeForVoltage(trigger.levelVolts, currentVdiv[1], currentOffset[1])};
@@ -449,22 +490,23 @@ struct DscopeSource::Impl {
         setting.divL = static_cast<uint16_t>(divider & 0xFFFFu);
         setting.divH = static_cast<uint16_t>(divider >> 16);
         setting.countHeader = 0x0302;
-        const uint64_t count = actualSamples >> 4; // channel_mode.num / ch_num == 1
+        const uint64_t groups = static_cast<uint64_t>(kChannels / enabledChannels);
+        const uint64_t count = (actualSamples / groups) >> 4;
         setting.cntL = static_cast<uint16_t>(count & 0xFFFFu);
         setting.cntH = static_cast<uint16_t>(count >> 16);
         setting.trigPosHeader = 0x0502;
         setting.trigGlbHeader = 0x0701;
-        setting.trigGlb = 0x0200; // 2 channels, 0 trigger stages
+        setting.trigGlb = static_cast<uint16_t>((enabledChannels & 0x1F) << 8);
         setting.dsoCountHeader = 0x0802;
-        const uint64_t dsoCount = limitSamples;
+        const uint64_t dsoCount = limitSamples / groups;
         setting.dsoCntL = static_cast<uint16_t>(dsoCount & 0xFFFFu);
         setting.dsoCntH = static_cast<uint16_t>(dsoCount >> 16);
         setting.chEnHeader = 0x0A02;
-        setting.chEnL = 0x0003;
+        setting.chEnL = channelMask & 0x03u;
         setting.fgainHeader = 0x0C01;
         setting.trigHeader = 0x40A0;
-        setting.trigMask0[0] = 0x0003;
-        setting.trigMask1[0] = 0x0003;
+        setting.trigMask0[0] = channelMask & 0x03u;
+        setting.trigMask1[0] = channelMask & 0x03u;
         setting.trigLogic0[0] = 2;
         setting.trigLogic1[0] = 2;
         for (int i = 1; i < kTriggerStages; ++i) {
@@ -517,10 +559,17 @@ struct DscopeSource::Impl {
             return nullptr;
         }
         // Reference driver re-sends vertical scale/offset after ARM.
+        const bool single = enabledChannels == 1;
         for (int ch = 0; ch < kChannels; ++ch) {
             const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
-            dsoCommand(0x08ULL + (static_cast<uint64_t>(ch) << 7) + fe.vgain);
-            dsoCommand(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff));
+            uint64_t vgain = fe.vgain;
+            if (single && fe.combComp != 0) {
+                vgain += static_cast<uint64_t>(fe.combComp) << 8;
+            }
+            const double comb =
+                combCompensateForOffset(currentOffset[ch], fe.combComp, enabledChannels);
+            dsoCommand(0x08ULL + (static_cast<uint64_t>(ch) << 7) + vgain);
+            dsoCommand(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff, comb));
         }
 
         std::vector<uint8_t> triggerBuffer(kUsb2HeaderSize, 0);
@@ -544,7 +593,7 @@ struct DscopeSource::Impl {
         }
 
         const DsoMetadata metadata =
-            parseMetadata(data.data(), static_cast<size_t>(got), actualSamples, kChannels);
+            parseMetadata(data.data(), static_cast<size_t>(got), actualSamples, enabledChannels);
         if (!metadata.valid) {
             error = "invalid DSO metadata packet";
             return nullptr;
@@ -554,11 +603,14 @@ struct DscopeSource::Impl {
                     ", expected " + std::to_string(divider) + ")";
             return nullptr;
         }
-        const uint64_t sampleCount = decodedSampleCount(metadata, limitSamples, kChannels);
-        const uint64_t firstSample = metadata.triggerOffset;
-        const uint64_t payloadBytes = actualSamples * 2;
-        if (sampleCount == 0 || (firstSample + sampleCount) * 2 > payloadBytes ||
-            (firstSample + sampleCount) * 2 > static_cast<uint64_t>(got)) {
+        const uint64_t sampleCount =
+            decodedSampleCount(metadata, limitSamples, enabledChannels);
+        const uint64_t payloadBytes = actualSamples * static_cast<uint64_t>(enabledChannels);
+        const uint64_t byteOffset = 2ULL * metadata.triggerOffset;
+        const uint64_t bytesNeeded =
+            byteOffset + sampleCount * static_cast<uint64_t>(enabledChannels);
+        if (sampleCount == 0 || bytesNeeded > payloadBytes ||
+            bytesNeeded > static_cast<uint64_t>(got)) {
             error = "decoded samples out of range";
             return nullptr;
         }
@@ -567,31 +619,50 @@ struct DscopeSource::Impl {
         capture->id = ++captureCounter;
         capture->sourceName = "DSCope U2P20";
         capture->sampleRate = actualSampleRate;
-        capture->channels.resize(kChannels);
 
         const Color colors[kChannels] = {Color::fromHex(0x4DD9FF), Color::fromHex(0xFFB454)};
-        for (int ch = 0; ch < kChannels; ++ch) {
-            Channel& channel = capture->channels[static_cast<size_t>(ch)];
-            channel.name = "CH" + std::to_string(ch);
-            channel.subtitle = "DSCope input " + std::to_string(ch) + " \xC2\xB7 " +
-                               formatVdiv(currentVdiv[ch]);
-            channel.color = colors[ch];
+        if (enabledChannels == 2) {
+            capture->channels.resize(kChannels);
+            for (int ch = 0; ch < kChannels; ++ch) {
+                Channel& channel = capture->channels[static_cast<size_t>(ch)];
+                channel.name = "CH" + std::to_string(ch);
+                channel.subtitle = "Input " + std::to_string(ch) + " \xC2\xB7 " +
+                                   formatVdiv(currentVdiv[ch]);
+                channel.color = colors[ch];
+                channel.enabled = true;
+                channel.offset = 0.0;
+                channel.samples.resize(static_cast<size_t>(sampleCount));
+            }
+            const int zero0 = metadata.hwOffset0;
+            const int zero1 = metadata.hwOffset1;
+            for (uint64_t i = 0; i < sampleCount; ++i) {
+                const size_t base = static_cast<size_t>(byteOffset + 2 * i);
+                const int raw0 = data[base];
+                const int raw1 = data[base + 1];
+                // DSView conversion: (hw_offset - raw) * vdiv * 10 / (ref_max-ref_min).
+                capture->channels[0].samples[static_cast<size_t>(i)] = static_cast<float>(
+                    (zero0 - raw0) * voltageScaleVoltsPerCount(currentVdiv[0]));
+                capture->channels[1].samples[static_cast<size_t>(i)] = static_cast<float>(
+                    (zero1 - raw1) * voltageScaleVoltsPerCount(currentVdiv[1]));
+            }
+        } else {
+            const int active = (channelMask & 0x01u) ? 0 : 1;
+            capture->channels.resize(1);
+            Channel& channel = capture->channels[0];
+            channel.name = "CH" + std::to_string(active);
+            channel.subtitle = "Input " + std::to_string(active) + " \xC2\xB7 " +
+                               formatVdiv(currentVdiv[active]) + " \xC2\xB7 2M";
+            channel.color = colors[active];
             channel.enabled = true;
             channel.offset = 0.0;
             channel.samples.resize(static_cast<size_t>(sampleCount));
-        }
-
-        const int zero0 = metadata.hwOffset0;
-        const int zero1 = metadata.hwOffset1;
-        for (uint64_t i = 0; i < sampleCount; ++i) {
-            const size_t base = static_cast<size_t>(2 * (firstSample + i));
-            const int raw0 = data[base];
-            const int raw1 = data[base + 1];
-            // DSView conversion: (hw_offset - raw) * vdiv * 10 / (ref_max-ref_min).
-            capture->channels[0].samples[static_cast<size_t>(i)] = static_cast<float>(
-                (zero0 - raw0) * voltageScaleVoltsPerCount(currentVdiv[0]));
-            capture->channels[1].samples[static_cast<size_t>(i)] = static_cast<float>(
-                (zero1 - raw1) * voltageScaleVoltsPerCount(currentVdiv[1]));
+            const int zero = active == 0 ? metadata.hwOffset0 : metadata.hwOffset1;
+            const float scale = voltageScaleVoltsPerCount(currentVdiv[active]);
+            for (uint64_t i = 0; i < sampleCount; ++i) {
+                const int raw = data[static_cast<size_t>(byteOffset + i)];
+                channel.samples[static_cast<size_t>(i)] =
+                    static_cast<float>((zero - raw) * scale);
+            }
         }
         return capture;
     }
@@ -657,18 +728,6 @@ bool DscopeSource::open(std::string* errorOut) {
                      "front-end tables\n");
     }
 
-    {
-        CaptureRequest defaults;
-        defaults.vdivMv = config_.vdivMv;
-        defaults.sampleRateHz = config_.sampleRateHz;
-        defaults.samplesPerChannel = config_.samplesPerChannel;
-        defaults.channels[0].offsetCode = config_.offset;
-        defaults.channels[1].offsetCode = config_.offset;
-        if (!impl_->prepareSettings(defaults, error)) {
-            impl_.reset();
-            return false;
-        }
-    }
     opened_ = true;
     return true;
 }
