@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -39,6 +40,16 @@ struct FrontendConfig {
     uint8_t combComp = 22;
     bool fromEeprom = false;
 };
+
+struct ChannelCalibration {
+    int8_t combDiffTop = 0;
+    int8_t combDiffBottom = 0;
+    uint16_t digiFineGain = 0;
+    bool fromEeprom = false;
+};
+
+constexpr uint8_t kCombAddr = 0x68;
+constexpr uint8_t kAdcCalAddr = 0x48;
 
 int vdivIndex(uint16_t vdivMv) {
     for (int i = 0; i < kVdivCount; ++i) {
@@ -86,6 +97,7 @@ struct DscopeSource::Impl {
     uint16_t currentOffset[kChannels] = {kDefaultOffset, kDefaultOffset};
     uint32_t captureCounter = 2000;
     std::array<std::array<FrontendConfig, kVdivCount>, kChannels> frontend{};
+    std::array<ChannelCalibration, kChannels> calibration{};
 
     ~Impl() { close(); }
 
@@ -314,6 +326,13 @@ struct DscopeSource::Impl {
                 continue;
             }
             const uint8_t combComp = zeroInfo[21];
+            ChannelCalibration& cal = calibration[static_cast<size_t>(ch)];
+            cal.combDiffTop = static_cast<int8_t>(zeroInfo[17]);
+            cal.combDiffBottom = static_cast<int8_t>(zeroInfo[18]);
+            cal.digiFineGain = static_cast<uint16_t>(
+                static_cast<uint16_t>(zeroInfo[22]) |
+                (static_cast<uint16_t>(zeroInfo[23]) << 8));
+            cal.fromEeprom = true;
             for (int i = 0; i < kVdivCount; ++i) {
                 const uint16_t preoff = readLe16(zeroInfo + 1 + 2 * i);
                 const uint32_t vgain = static_cast<uint32_t>(readLe16(vgaInfo + 1 + 2 * i)) << 8;
@@ -330,6 +349,53 @@ struct DscopeSource::Impl {
             }
         }
         return anyEeprom;
+    }
+
+    bool writeI2cRegister(uint8_t address, uint8_t value) {
+        return ctlWrite(CtlDest::I2cReg, address, &value, 1) >= 0;
+    }
+
+    // Program the COMB lookup RAM and digital fine-gain registers from the
+    // EEPROM calibration block. Without this, the time-interleaved single
+    // channel path (especially 200 MSa/s) shows strong even/odd sample
+    // mismatch (a regular zig-zag on zoomed edges).
+    bool programFrontendCalibration(std::string& error) {
+        for (int ch = 0; ch < kChannels; ++ch) {
+            const ChannelCalibration& cal = calibration[static_cast<size_t>(ch)];
+            const double diffTop =
+                cal.fromEeprom ? static_cast<double>(cal.combDiffTop) : 0.0;
+            const double diffBottom =
+                cal.fromEeprom ? static_cast<double>(cal.combDiffBottom) : 0.0;
+            const double slope = (diffBottom - diffTop) / (2.0 * 255.0);
+            const uint8_t indexAddr = static_cast<uint8_t>(kCombAddr + ch * 2);
+            const uint8_t valueAddr = static_cast<uint8_t>(kCombAddr + ch * 2 + 1);
+            for (int i = 0; i < 256; ++i) {
+                int value = static_cast<int>(std::lround(
+                    static_cast<double>(i) + static_cast<double>(i) * slope + diffTop * 0.5));
+                value = std::clamp(value, 0, 255);
+                if (!writeI2cRegister(indexAddr, static_cast<uint8_t>(i)) ||
+                    !writeI2cRegister(valueAddr, static_cast<uint8_t>(value))) {
+                    error = "failed to program COMB calibration table";
+                    return false;
+                }
+            }
+        }
+        return applyDigitalCalibration(error);
+    }
+
+    bool applyDigitalCalibration(std::string& error) {
+        for (int ch = 0; ch < kChannels; ++ch) {
+            const ChannelCalibration& cal = calibration[static_cast<size_t>(ch)];
+            const uint16_t fgain = cal.fromEeprom ? cal.digiFineGain : 0;
+            const uint8_t addr = static_cast<uint8_t>(kAdcCalAddr + (ch == 0 ? 3 : 5));
+            if (!writeI2cRegister(addr, static_cast<uint8_t>(fgain & 0xFF)) ||
+                !writeI2cRegister(static_cast<uint8_t>(addr + 1),
+                                  static_cast<uint8_t>(fgain >> 8))) {
+                error = "failed to program digital fine gain";
+                return false;
+            }
+        }
+        return true;
     }
 
     const FrontendConfig& frontendFor(int ch, uint16_t vdivMv) const {
@@ -401,6 +467,9 @@ struct DscopeSource::Impl {
         if (!prepareSettings(request, error)) {
             return false;
         }
+        if (!applyDigitalCalibration(error)) {
+            return false;
+        }
         if (!writeByte(CtlDest::Stop, 0)) {
             error = "STOP command failed";
             return false;
@@ -411,9 +480,12 @@ struct DscopeSource::Impl {
             return false;
         }
         {
-            const uint8_t combMode = enabledChannels == 1
-                                         ? (((channelMask & 0x01u) != 0) ? 0x0D : 0x0E)
-                                         : 0x03;
+            // Normal acquisition always restores COMB mode 0x03 (the values
+            // 0x0D/0x0E are only used internally by DSView's zero-calibration
+            // routine). Using 0x0D/0x0E during normal single-channel capture
+            // interleaves the two ADC paths with an offset mismatch, which
+            // shows up as a strong zig-zag on zoomed 200 MSa/s waveforms.
+            const uint8_t combMode = 0x03;
             if (ctlWrite(CtlDest::I2cReg, 0x6E, &combMode, 1) < 0) {
                 error = "failed to configure COMB mode";
                 return false;
@@ -722,10 +794,15 @@ bool DscopeSource::open(std::string* errorOut) {
         return false;
     }
 
-    if (!impl_->loadFrontendConfig()) {
+    const bool haveEepromCalibration = impl_->loadFrontendConfig();
+    if (!haveEepromCalibration) {
         std::fprintf(stderr,
                      "SmoothView: EEPROM calibration unavailable, using default DSCope "
                      "front-end tables\n");
+    }
+    if (!impl_->programFrontendCalibration(error)) {
+        impl_.reset();
+        return false;
     }
 
     opened_ = true;
