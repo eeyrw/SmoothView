@@ -1,14 +1,18 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <SDL3/SDL.h>
 
 #include "smoothview/render/RenderBackend.hpp"
+#include "smoothview/waveform/CaptureSource.hpp"
 #include "smoothview/waveform/Waveform.hpp"
 
 namespace sv {
@@ -21,11 +25,17 @@ struct ScheduledInput {
 struct AppOptions {
     std::string screenshotPath;
     int screenshotFrames = 0;
+    int screenshotDelayMs = 0; // >0 keeps pacing the loop so live capture can be tested
     bool startPaused = false;
 
     /// Deterministic input injection for automated UI tests. Events are pushed
     /// into SDL's queue right before polling on the given frame index.
     std::vector<ScheduledInput> scheduledInputs;
+
+    /// Optional external capture source (e.g. DSCope USB). When null, the
+    /// built-in demo signal generator is used.
+    std::shared_ptr<CaptureSource> captureSource;
+    std::shared_ptr<Capture> initialCapture;
 };
 
 /// Read-only state snapshot used by automated interaction tests.
@@ -166,6 +176,12 @@ private:
     void activateTarget(const HitTarget& target);
     int hitTestChannel(Vec2 point) const;
     void advanceDemoFrame();
+    void startCaptureWorker();
+    void stopCaptureWorker();
+    void captureWorkerLoop();
+    void requestHardwareCapture();
+    bool pollCaptureResult(uint64_t nowNs);
+    bool isCaptureBusy() const;
     void swapCapture(const std::shared_ptr<Capture>& next, bool preserveDisplayState);
     void copyDisplayState(const Capture& from, Capture& to) const;
     Viewport defaultView() const;
@@ -190,7 +206,23 @@ private:
 
     std::vector<std::shared_ptr<Capture>> frames_;
     std::shared_ptr<Capture> capture_;
+    std::shared_ptr<CaptureSource> captureSource_;
+    std::string sourceError_;
     size_t frameIndex_ = 0;
+
+    // Asynchronous hardware capture. The worker thread is the only thread that
+    // calls captureSource_->acquire() once the UI loop has started; results are
+    // handed back to the UI thread and applied only between drag gestures.
+    std::thread captureWorker_;
+    mutable std::mutex captureMutex_;
+    std::condition_variable captureCv_;
+    bool captureWorkerStop_ = false;
+    bool captureRequested_ = false;
+    bool captureInFlight_ = false;
+    bool captureResultReady_ = false;
+    bool singleShotPending_ = false;
+    std::shared_ptr<Capture> captureResult_;
+    std::string captureResultError_;
 
     Viewport view_;
     int selected_ = 0;

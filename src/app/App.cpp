@@ -194,10 +194,30 @@ Color alpha(Color c, float a) { return c.withAlpha(a); }
 } // namespace
 
 App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
-    : backend_(backend), window_(window), options_(options) {
-    frames_ = demo::makeDemoFrames();
-    if (!frames_.empty()) {
-        capture_ = frames_[0];
+    : backend_(backend), window_(window), options_(std::move(options)) {
+    captureSource_ = options_.captureSource;
+    if (captureSource_) {
+        if (options_.initialCapture) {
+            capture_ = options_.initialCapture;
+        }
+        if (!capture_) {
+            std::string error;
+            capture_ = captureSource_->acquire(&error);
+            if (!capture_) {
+                sourceError_ = error.empty() ? "capture source failed" : error;
+                captureSource_.reset();
+                SDL_Log("SmoothView: %s", sourceError_.c_str());
+            }
+        }
+    }
+    if (!capture_) {
+        frames_ = demo::makeDemoFrames();
+        if (!frames_.empty()) {
+            capture_ = frames_[0];
+        }
+    }
+    if (captureSource_) {
+        startCaptureWorker();
     }
     running_ = !options_.startPaused;
     selected_ = capture_ && !capture_->channels.empty() ? 0 : -1;
@@ -223,6 +243,7 @@ App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
 }
 
 App::~App() {
+    stopCaptureWorker();
     for (SDL_Cursor*& cursor : cursors_) {
         if (cursor) {
             SDL_DestroyCursor(cursor);
@@ -258,10 +279,13 @@ int App::run() {
     const uint64_t started = SDL_GetTicksNS();
     startNs_ = started;
     previousFrameNs_ = started;
-    nextAcquireNs_ = started + 900'000'000ULL;
+    nextAcquireNs_ = started + (captureSource_ ? 700'000'000ULL : 900'000'000ULL);
     lastAcquireNs_ = started;
 
     const bool screenshotMode = !options_.screenshotPath.empty();
+    const bool realtimeScreenshot = screenshotMode && options_.screenshotDelayMs > 0;
+    const uint64_t screenshotDelayNs =
+        static_cast<uint64_t>(std::max(0, options_.screenshotDelayMs)) * 1'000'000ULL;
     const int wantedFrames = std::max(1, options_.screenshotFrames + 1);
 
     while (!quit_) {
@@ -285,7 +309,8 @@ int App::run() {
         drawFrame(frameStart);
         ++frameCounter_;
 
-        if (screenshotMode && !screenshotTaken_ && frameCounter_ >= wantedFrames) {
+        if (screenshotMode && !screenshotTaken_ && frameCounter_ >= wantedFrames &&
+            (!realtimeScreenshot || frameStart - started >= screenshotDelayNs)) {
             std::string error;
             if (!backend_.saveScreenshot(options_.screenshotPath, &error)) {
                 SDL_Log("SmoothView: screenshot failed: %s", error.c_str());
@@ -298,7 +323,7 @@ int App::run() {
 
         backend_.endFrame();
 
-        if (!screenshotMode) {
+        if (!screenshotMode || realtimeScreenshot) {
             const uint64_t afterPresent = SDL_GetTicksNS();
             const double interval = static_cast<double>(frameStart - previousFrameNs_) / 1e9;
             if (interval > 1e-5 && interval < 0.5) {
@@ -373,7 +398,23 @@ App::Layout App::computeLayout() const {
 // ---------------------------------------------------------------------------
 
 void App::update(uint64_t nowNs) {
-    if (running_ && capture_) {
+    if (captureSource_) {
+        pollCaptureResult(nowNs);
+        if (running_ && capture_) {
+            if (dragMode_ == DragMode::None && !mouseDown_) {
+                if (nowNs >= nextAcquireNs_ && !isCaptureBusy()) {
+                    requestHardwareCapture();
+                    nextAcquireNs_ = nowNs + 700'000'000ULL;
+                }
+            } else {
+                nextAcquireNs_ = nowNs + 220'000'000ULL;
+            }
+        } else if (singleShotPending_ && dragMode_ == DragMode::None && !mouseDown_) {
+            if (!isCaptureBusy()) {
+                requestHardwareCapture();
+            }
+        }
+    } else if (running_ && capture_) {
         if (dragMode_ == DragMode::None && !mouseDown_) {
             if (nowNs >= nextAcquireNs_) {
                 advanceDemoFrame();
@@ -602,10 +643,15 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     const float dividerX = 170.0f;
     backend_.drawLine({dividerX, cy - 12.0f}, {dividerX, cy + 12.0f}, theme::border, 1.0f);
 
-    const bool running = running_;
-    const Color statusColor = running ? theme::positive : theme::warning;
+    const bool hasSourceError = !sourceError_.empty();
+    const bool running = running_ && !hasSourceError;
+    const bool hardwareBusy =
+        captureSource_ && !hasSourceError && (isCaptureBusy() || singleShotPending_);
+    const bool activeStatus = running || hardwareBusy;
+    const Color statusColor = hasSourceError ? theme::danger
+                                             : (activeStatus ? theme::positive : theme::warning);
     float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(nowNs - startNs_) * 0.0042f);
-    if (running) {
+    if (activeStatus) {
         const float sinceCapture = static_cast<float>(nowNs - lastAcquireNs_) / 1e9f;
         if (sinceCapture < 0.45f) {
             pulse = std::max(pulse, 1.0f - sinceCapture / 0.45f);
@@ -614,8 +660,11 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
                             alpha(statusColor, 0.10f + pulse * 0.14f));
     }
     backend_.fillCircle({190.0f, cy}, 3.1f, statusColor);
-    drawCaps(running ? "RUNNING" : "STOPPED", 201.0f, cy + 0.5f, 9.2f, statusColor,
-             FontWeight::Bold, HAlign::Left, VAlign::Middle, 1.05f);
+    const char* statusLabel =
+        hasSourceError ? "HW ERROR"
+                       : (hardwareBusy && !running ? "ACQUIRING" : (running ? "RUNNING" : "STOPPED"));
+    drawCaps(statusLabel, 201.0f, cy + 0.5f, 9.2f, statusColor, FontWeight::Bold, HAlign::Left,
+             VAlign::Middle, 1.05f);
 
     const float sourceX = 276.0f;
     const std::string sourceName = capture_ ? capture_->sourceName : std::string("No source");
@@ -1355,9 +1404,16 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
         drawText("Overview  \xC2\xB7  Drag the highlighted window, resize from its left/right edge",
                  18.0f, cy, sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
                                  VAlign::Middle));
-    } else if (running_) {
-        drawText("Acquiring", 18.0f, cy, sans(10.4f, theme::textMuted, FontWeight::Regular,
-                                              HAlign::Left, VAlign::Middle));
+    } else if (!sourceError_.empty()) {
+        backend_.fillCircle({21.0f, cy}, 3.0f, theme::danger);
+        backend_.pushClip({32.0f, layout.statusBar.y, layout.statusBar.w - 32.0f - 340.0f,
+                           layout.statusBar.h});
+        drawText("Source error: " + sourceError_, 32.0f, cy,
+                 sans(10.4f, theme::danger, FontWeight::Medium, HAlign::Left, VAlign::Middle));
+        backend_.popClip();
+    } else if (running_ || (captureSource_ && (isCaptureBusy() || singleShotPending_))) {
+        drawText(captureSource_ ? "DSCope acquiring" : "Acquiring", 18.0f, cy,
+                 sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left, VAlign::Middle));
     } else {
         drawText("Acquisition paused  \xC2\xB7  Press Space to resume", 18.0f, cy,
                  sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left, VAlign::Middle));
@@ -1474,6 +1530,126 @@ void App::advanceDemoFrame() {
     frameIndex_ = (frameIndex_ + 1) % frames_.size();
     swapCapture(frames_[frameIndex_], true);
     lastAcquireNs_ = SDL_GetTicksNS();
+}
+
+void App::startCaptureWorker() {
+    stopCaptureWorker();
+    {
+        std::lock_guard<std::mutex> lock(captureMutex_);
+        captureWorkerStop_ = false;
+        captureRequested_ = false;
+        captureInFlight_ = false;
+        captureResultReady_ = false;
+        captureResult_.reset();
+        captureResultError_.clear();
+    }
+    captureWorker_ = std::thread(&App::captureWorkerLoop, this);
+}
+
+void App::stopCaptureWorker() {
+    {
+        std::lock_guard<std::mutex> lock(captureMutex_);
+        captureWorkerStop_ = true;
+        captureRequested_ = false;
+    }
+    captureCv_.notify_all();
+    if (captureWorker_.joinable()) {
+        captureWorker_.join();
+    }
+    std::lock_guard<std::mutex> lock(captureMutex_);
+    captureInFlight_ = false;
+    captureResultReady_ = false;
+    captureResult_.reset();
+    captureResultError_.clear();
+}
+
+void App::captureWorkerLoop() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(captureMutex_);
+            captureCv_.wait(lock, [this] { return captureWorkerStop_ || captureRequested_; });
+            if (captureWorkerStop_) {
+                return;
+            }
+            captureRequested_ = false;
+            captureInFlight_ = true;
+        }
+
+        std::string error;
+        std::shared_ptr<Capture> result;
+        if (captureSource_) {
+            result = captureSource_->acquire(&error);
+        } else {
+            error = "capture source is not available";
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(captureMutex_);
+            captureInFlight_ = false;
+            captureResult_ = std::move(result);
+            captureResultError_ = std::move(error);
+            captureResultReady_ = true;
+        }
+    }
+}
+
+void App::requestHardwareCapture() {
+    if (!captureSource_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(captureMutex_);
+        if (captureWorkerStop_ || captureRequested_ || captureInFlight_ || captureResultReady_) {
+            return;
+        }
+        captureRequested_ = true;
+    }
+    captureCv_.notify_one();
+}
+
+bool App::isCaptureBusy() const {
+    std::lock_guard<std::mutex> lock(captureMutex_);
+    return captureRequested_ || captureInFlight_ || captureResultReady_;
+}
+
+bool App::pollCaptureResult(uint64_t nowNs) {
+    if (!captureSource_ || dragMode_ != DragMode::None || mouseDown_) {
+        return false;
+    }
+    std::shared_ptr<Capture> result;
+    std::string error;
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lock(captureMutex_);
+        if (captureResultReady_) {
+            ready = true;
+            result = std::move(captureResult_);
+            captureResult_.reset();
+            error = std::move(captureResultError_);
+            captureResultError_.clear();
+            captureResultReady_ = false;
+        }
+    }
+    if (!ready) {
+        return false;
+    }
+    singleShotPending_ = false;
+    if (result) {
+        if (capture_) {
+            copyDisplayState(*capture_, *result);
+        }
+        capture_ = std::move(result);
+        sourceError_.clear();
+        lastAcquireNs_ = nowNs;
+        statsDirty_ = true;
+        nextAcquireNs_ = nowNs + 120'000'000ULL;
+        return true;
+    }
+    sourceError_ = error.empty() ? "capture failed" : error;
+    running_ = false;
+    SDL_Log("SmoothView: capture source error: %s", sourceError_.c_str());
+    nextAcquireNs_ = nowNs + 500'000'000ULL;
+    return false;
 }
 
 Viewport App::defaultView() const {
@@ -1922,15 +2098,25 @@ void App::activateTarget(const HitTarget& target) {
         running_ = !running_;
         const uint64_t now = SDL_GetTicksNS();
         if (running_) {
-            nextAcquireNs_ = now + 700'000'000ULL;
+            singleShotPending_ = false;
+            nextAcquireNs_ = now + (captureSource_ ? 30'000'000ULL : 700'000'000ULL);
             lastAcquireNs_ = now;
+        } else {
+            singleShotPending_ = false;
         }
         break;
     }
     case Action::SingleShot:
-        advanceDemoFrame();
-        running_ = false;
-        lastAcquireNs_ = SDL_GetTicksNS();
+        if (captureSource_) {
+            running_ = false;
+            singleShotPending_ = true;
+            if (!isCaptureBusy()) {
+                requestHardwareCapture();
+            }
+        } else {
+            advanceDemoFrame();
+            running_ = false;
+        }
         break;
     case Action::FitX:
         fitX();

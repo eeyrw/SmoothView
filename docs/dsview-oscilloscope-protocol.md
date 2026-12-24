@@ -222,18 +222,18 @@ struct ctl_wr_cmd {
 对没有 `PREOFF` 特性的 U2P20：
 
 ```
-preoff     = vga_defaults[vga_id].preoff = 60
-offset_mid = 512 (默认 offset)
-offset_max = 1023
-pwm_off    = (offset + comb_compensate) / offset_max * vpos_trans
+offset_mid = 1 << (bits - 1)             = 128   (bits = unit_bits = 8)
+offset_max = (1 << bits) - 1.0           = 255.0
+preoff     = profile 默认 60，或 EEPROM 中对应档位的 preoff
+pwm_off    = (uint64_t)((offset + comb_compensate) / offset_max * vpos_trans)
 comb_compensate = (comb_comp != 0 且使能单通道) ? ... : 0
 dso_offset = (offset << 32) + pwm_off + preoff
 cmd        = 0x10 + (index << 7) + (dso_offset << 8)
 ```
 
-双通道时 `comb_compensate = 0`；`vpos_trans` 初值为 `930`。参考代码中 `offset` 在 `[ref_min, ref_max] = [10, 245]` 之间会被限幅，默认 `512` 会先被限幅到 `245`（见 `config_set(SR_CONF_PROBE_OFFSET)` 对 `ch->offset` 的限制），随后 `pwm_off = floor/截断(245/1023*930)`。**这一限幅与默认值的关系需要实机验证**；直接使用默认 512 是否安全尚未确认。独立实现应先在硬件上确认零点位置，再决定默认 offset 参数。
+双通道时 `comb_compensate = 0`；`vpos_trans` 默认 930 或来自 EEPROM（本机 CH0=920、CH1=915）。`offset` 是 8 位量程的代码，参考代码 `config_set(SR_CONF_PROBE_OFFSET)` 将其限幅在 `[ref_min, ref_max] = [10, 245]`；**推荐中点 `offset = 128`**。注意 `offset_max` 是 `2^bits - 1 = 255`，不是 `pwm` 硬件计数上限 1023；若误用 1023 会让前端偏置整体算错（本笔记的早期草稿即出现过此错误，已在 7.1 节修正）。
 
-`vpos_trans` 来自 `cmd_zero_info`（EEPROM）或 profile 默认值；`offset` 与 `hw_offset` 的关系也由 FPGA/固件维护。
+`offset` 的低 8 位会作为状态块中的 `hw_offset` 返回；`vpos_trans` 与 `preoff` 来自 `cmd_zero_info`（EEPROM）或 profile 默认值。正确使用 `offset=128` 时，raw 零点约等于 `hw_offset`；残余的 4–8 个 code 偏差由 EEPROM 的 `preoff/vpos_trans` 修正或由参考代码的 zero 校准消除。
 
 ### 4.4 采样率与触发默认参数
 
@@ -424,48 +424,66 @@ vlen != 0
 
 ### 7.1 实机采集验证记录（U2P20，2026-12-24）
 
-在加载 `DSCopeU2P20.bin` 后，使用参考流程执行了一次 1 MSa/s、双通道、65536 点、1 V/div 的采集（`DSL_setting.mode = 0x0010`、`div_l=100`、`ch_en_l=0x3`、`trigger_en=0`）：
+在加载 `DSCopeU2P20.bin` 后，使用参考流程执行 1 MSa/s、双通道、65536 点、1 V/div 的采集（`DSL_setting.mode = 0x0010`、`div_l=100`、`ch_en_l=0x3`、`trigger_en=0`）：
 
 - FPGA 配置成功，`HW_STATUS` 从 `0xB0` 变为 `0xC9`（`GPIF_DONE/FPGA_DONE/LED_GREEN` 置位），HDL 版本读回 `0x0E`。
-- `BULK_WR` 的 3 字节参数使用 `sizeof(DSL_setting)/2 = 186` 时，ARM 成功，`bulk OUT` 实际传输 372 字节；说明 `DSL_setting` 大小为 **372 字节**。至于该参数量纲是“16 位字数”还是“字节数”，仍建议在更多固件上复核。
+- `BULK_WR` 的 3 字节参数使用 `sizeof(DSL_setting)/2 = 186` 时 ARM 成功，Bulk OUT 实际传输 372 字节；由此确认 `DSL_setting` 大小为 **372 字节**。该参数按 `uint16_t` 字数计，与位流配置路径的字节数单位不同。
 - 数据包长度 131,584 字节 = 512 字节对齐后的 `65536*2 + 512`；`pkt_id=0xA500`、`vlen=65536`、`sample_divider=100`、`trig_offset=0`，与第 6 节公式一致。
-- 把一路通道接到示波器自带方波校准端，CH0 数据出现稳定方波：**高、低电平约 63 与 132（8 位 raw）**，周期约 500 个采样点（1 MSa/s 下为 **2 kHz**，占空比约 50%），峰峰值约 69 个 raw code，按 1 V/div 换算约 **2.94 Vpp**。CH1 为常数（约 136），说明校准信号接在 **CH0**。
-- 改变 OFFSET 命令中的 `offset`（默认表 `vpos_trans=930`、`preoff=60`）时，CH0 方波整体平移，约每 1 个 offset 单位移动 0.25 个 raw code；状态块 `hw_offset` 字节实测等于 `offset & 0xff`。在当前未加载 EEPROM 校准、未做 zero 校准的配置下，raw 零点与 `hw_offset` 字段并不能直接对应（例如 offset=512 时实测方波 raw 63/132、`hw_offset=0`），因此 **DSView 的 `(hw_offset - raw)` 公式不能直接用于未经校准的默认配置**。
-- 已读取到有效 EEPROM 校准数据（未写入）：例如 CH0 `preoff[]={71,57,50,47,72,55,50,46}`（对应 10/20/50/100/200/500/1000/2000 mV/div）、`vpos_trans=920`、`vgain[1000mV]=0x06CA<<8`；CH1 `preoff[]={63,48,39,35,65,46,39,36}`、`vpos_trans=915`、`vgain[1000mV]=0x0647<<8`。后续应使用这些校准值并实现 zero 校准/零点映射，而不是长期依赖默认表。
+- 把一路通道接到示波器自带方波校准端时，CH0 出现稳定方波：raw 约 **62..133**（去掉边缘过冲后的主电平约 63 与 132）；高、低电平各约 500 个采样点（1 MSa/s 下 0.5 ms），完整周期约 1000 个采样点 = **1 kHz**，占空比约 50%；峰峰值约 69 个 raw code，按 1 V/div 为 **2.94 Vpp**。CH1 约为常数 136，说明校准信号接在 **CH0**。
+- 使用正确的 `offset_max = 255` 与 `offset = 128`（默认表）时，状态块 `hw_offset = 128`，`(hw_offset - raw) * 10/235` 给出方波约 **-0.21 V .. +2.81 V**、CH1 约 -0.3 V。零点偏差约 4–8 个 raw code（≈0.17–0.34 V），来自未按本机 EEPROM 校准的 `preoff/vpos_trans`。
+- 读取到本机有效 EEPROM 校准数据（只读，未写入）：
+  - CH0：`preoff[]={71,57,50,47,72,55,50,46}`（10/20/50/100/200/500/1000/2000 mV/div）、`vpos_trans=920`、`vgain[1000mV]=0x06CA00`；
+  - CH1：`preoff[]={63,48,39,35,65,46,39,36}`、`vpos_trans=915`、`vgain[1000mV]=0x064700`。
+  在 `offset=128` 下改用这些 EEPROM 前端值后，无信号输入时 raw 稳定在 128/129 附近（约 1 LSB 噪声），即零点与 `hw_offset=128` 对齐，验证了第 7 节 `(hw_offset - raw) * scale` 公式。
+- 加载 EEPROM 前端值后的方波复测（经由 `DscopeSource` 接入 UI，1 MSa/s / 8192 点 / 1 V/div，界面截图 `docs/images/smoothview-dscope.png`）：CH0 显示 **0 .. 2.94 V** 的稳定方波，界面测量 **Vpp 2.98 V、频率 1.00 kHz、均值 1.491 V**；CH1 为 0 V 附近 1 LSB 噪声（约 -43..0 mV）。证明 EEPROM 前端表、电压换算与 UI 采集链路可用。自动 zero 校准仍未移植，其他档位/温度下的绝对精度仍建议用已知信号复核。
 
-这表明 USB 控制、FPGA 配置、DSL ARM、Bulk 传输和状态块解析链路均已打通；剩余关键问题是**未校准配置下 raw 零点/hw_offset 的映射**，以及更高采样率与单通道模式。
+其余结论：USB 控制、FPGA 配置、DSL ARM、Bulk 传输、状态块解析和 EEPROM 只读校准均已打通；尚未实现参考代码中的自动 zero / ADC fine-gain 校准状态机（`dso_zero`、`dsl_probe_cali_fgain`），单通道模式与高级触发也未实现。
 
 - `get_measure()` 中的 `acc_mean`、`acc_square` 等是 FPGA 累加统计，需除以有效样本数后按相同 scale 换算；具体 bit 精度和溢出行为待实机确认。
 
-## 8. 校准与探头 EEPROM（后续工作）
+## 8. 校准与探头 EEPROM
 
 `dso_load_eep()`（`dscope.c`）在打开设备时从 NVM 读取每个通道的：
 
-- `cmd_zero_info`：各档位 `preoff`、`comb_diff_top/botom`、`vpos_trans`、`comb_comp`、`digi_fgain`、四路 ADC fine gain 校准码等；
-- `cmd_vga_info`：各档位 `vgain`。
+- `cmd_zero_info`（30 字节）：`zero_addr`、8 个档位的 `preoff`（各 16 位）、`diff0/1`、`vpos_trans`、`comb_comp`、四路 ADC fine gain 校准码、四路 comb fine gain 码；
+- `cmd_vga_info`（17 字节）：`vga_addr`、8 个档位的 `vgain`（各 16 位，实际使用时左移 8 位）。
 
-地址规则（U2P20 非 SEEP/FLASH 分支）：
+地址规则（U2P20 非 SEEP/FLASH 分支，`sizeof(cmd_zero_info)=30`、`sizeof(cmd_vga_info)=17`、步长 47）：
 
-- 零偏信息地址：`(zero_big_addr << 8) + zero_info.zero_addr`，`zero_big_addr=0x20`，`zero_base_addr=0x40`，`zero_info.zero_addr = 0x40 + index * (sizeof(cmd_zero_info) + sizeof(cmd_vga_info))`。
-- VGA 信息地址：`... + vga_info.vga_addr`，`vga_info.vga_addr = zero_info.zero_addr + sizeof(cmd_zero_info)`。
-- 若读回的地址字段不匹配，认为 EEPROM 无效并回退到默认表。
+- 零偏信息地址：`(zero_big_addr << 8) + zero_addr`，`zero_big_addr=0x20`，`zero_addr = 0x40 + index * 47`；
+- VGA 信息地址：`(zero_big_addr << 8) + vga_addr`，`vga_addr = zero_addr + 30`；
+- 若读回的首字节地址字段不匹配，认为 EEPROM 无效并回退到默认表。
 
-`dso_zero()` 是自动零点/细增益校准状态机，需要在采集数据流上反复读取状态累加值并下发 vdiv/offset 命令。它依赖 `mstatus_valid`，而 `mstatus` 来自接收到的状态块。SmoothView 第一版不实现校准；上电后第一次采集前建议确认 `vpos_trans`、默认 `vgain` 和 `offset` 是否能得到合理波形。
+SmoothView v0.2.0 的 `DscopeSource::open()` 已实现上述 EEPROM 只读加载：按用户选择的 `vdivMv` 取对应档位的 `preoff`、`vpos_trans` 与 `vgain` 下发 VDIV/OFFSET 命令；读取失败或值无效时回退到默认表。**不写 EEPROM/NVM**。
 
-`DSL_CTL_NVM`（dest 12）的读写在 `dsl_wr_nvm/dsl_rd_nvm` 中通过 I2C 桥完成，本阶段未移植。
+尚未移植：参考代码 `dso_zero()` 自动零点/细增益校准状态机、`dsl_probe_cali_fgain()`、`AUTO_VGAIN` 的 `vpos_trans` 修正以及单通道 comb 补偿。由于这些校准未做，绝对电压精度仍属实验性质。
 
-## 9. 建议的 SmoothView 硬件后端实现范围（第一版）
+`DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-1. 打开 `2a0e:0027`，claim interface 0；读取固件版本（major 必须为 2）与 `HW_STATUS`。
-2. 若 `FPGA_DONE == 0`，从用户提供的路径加载 `DSCopeU2P20.bin` 并执行第 3 节流程；校验 HDL 版本 `0x0E`。
-3. 使用默认表配置双通道（CH0/CH1 均使能）：
-   - 写 DSO sync（`0xA5A5A500`）与通道前端（EN0/EN1、耦合）；
-   - 选择 VDIV（例如 1000 mV/div 或 2000 mV/div，先小范围试采）；
-   - 发送 VDIV、OFFSET 默认值、采样率（先 1–10 MSa/s 低速，降低 USB/内存压力）、触发关闭参数；
-4. `STOP`，准备 `DSL_setting`（先低速/较小 `limit_samples` 如 16384–262144，`limit_samples` 应是 1024 对齐相关值，需实测），ARM；
-5. 提交 512 字节触发头与数据 bulk IN，发 `START`；解析 `pkt_id`、`vlen`、`trig_offset`、`sample_divider`、`hw_offset`；
-6. 将 8 位交织样本按第 7 节换成电压，生成 2 个 `Channel`（或 4 通道中的前 2 路）交给现有 UI；
-7. 实机确认 `BULK_WR` 长度字段、`limit_samples`/`actual_samples`、缺少 EEPROM 校准时的零点，再扩展到更高采样率、单通道、触发、分段采集。
+## 9. SmoothView 硬件后端现状（v0.2.0）
+
+已实现并接入 UI 的部分：
+
+1. `src/hardware/DscopeSource.cpp`（仅在找到 libusb-1.0 时编译）实现 `CaptureSource`：
+   - 打开 `2a0e:0027`、claim interface 0，读取固件版本（major=2）与 `HW_STATUS`；
+   - `FPGA_DONE=0` 时从 `--bitstream` 加载 `DSCopeU2P20.bin`，校验 HDL `0x0E`；
+   - 只读 EEPROM 取 `preoff/vpos_trans/vgain`，双通道 DC 耦合，发送 DSO sync / EN / VDIV / OFFSET（默认 128）/ 采样率 / 关闭触发参数；
+   - ARM（`DSL_setting` 372 字节）、发送 START、读取 512 字节触发位置包与数据包，解析状态块，按 `(hw_offset - raw) * vdiv * 10 / (ref_max-ref_min) / 1000` 生成两个 `Channel`（CH0/CH1）；
+   - 每次 `acquire()` 完成一次 STOP→配置→ARM→START→读取；错误通过 `std::string* error` 返回。
+2. `App` 通过 `AppOptions::captureSource / initialCapture` 接收外部采集源：
+   - 启动时用主线程采集的第一帧初始化视图（窗口显示前完成）；进入主循环后创建后台采集线程，`Run/Pause` 约每 700 ms 请求一次 `acquire()`（单次实测约 320 ms，不阻塞 UI），`Single` 请求一次后停止；
+   - 采集结果由工作线程写回，UI 线程在帧边界取用；若结果到达时正在拖拽/按键，会等手势结束后再应用，避免拖拽目标突然跳变；
+   - 新采集帧保留用户拖动过的通道显示偏置与显隐状态；采集失败时保留最后一帧，顶部状态显示 `HW ERROR`，状态栏显示错误并停止自动采集。
+3. `main.cpp` CLI：
+   - `--source demo|dscope`、`--bitstream PATH`、`--rate HZ`、`--samples N`、`--vdiv MV`、`--offset N`；
+   - 打开或首帧采集失败时打印原因并回退 Demo 源。
+4. `tools/dscope_probe.cpp` 保留为独立的协议验证工具（默认表 / 原始值诊断，不依赖 UI）。
+
+后续工作：
+
+- 实现 `dso_zero()` 等价校准流程，消除残余零点偏移与通道间增益差（当前主要依赖 EEPROM 前端表）。
+- 优化高采样率/大深度采集的 USB 传输与缓冲策略（后台线程已就位，单次 8 kpts 实测约 320 ms）。
+- 支持单通道、AC 耦合、触发、更高采样率/深度、分段采集与文件导入导出。
 
 ## 10. 安全与边界
 

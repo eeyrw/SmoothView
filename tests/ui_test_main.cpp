@@ -7,11 +7,14 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -96,6 +99,44 @@ void click(std::vector<sv::ScheduledInput>& inputs, int frame, float x, float y)
 struct ScenarioResult {
     sv::AppDebugState state;
     std::string backendName;
+};
+
+class FakeExternalSource final : public sv::CaptureSource {
+public:
+    std::string name() const override { return "Fake hardware"; }
+
+    std::shared_ptr<sv::Capture> makeCapture() {
+        auto capture = std::make_shared<sv::Capture>();
+        capture->id = nextId++;
+        capture->sourceName = "Fake hardware";
+        capture->sampleRate = 1'000'000.0;
+        capture->channels.resize(2);
+        for (int ch = 0; ch < 2; ++ch) {
+            sv::Channel& channel = capture->channels[static_cast<size_t>(ch)];
+            channel.name = "CH" + std::to_string(ch);
+            channel.subtitle = "Fake input " + std::to_string(ch);
+            channel.color = ch == 0 ? sv::Color::fromHex(0x4DD9FF) : sv::Color::fromHex(0xFFB454);
+            channel.samples.resize(8192);
+            for (size_t i = 0; i < channel.samples.size(); ++i) {
+                const double phase = std::fmod(static_cast<double>(i) / 1'000'000.0 * 2000.0, 1.0);
+                channel.samples[i] = ch == 0 ? static_cast<float>(phase < 0.5 ? 2.0 : 0.0) : 0.1f;
+            }
+        }
+        return capture;
+    }
+
+    std::shared_ptr<sv::Capture> acquire(std::string* error) override {
+        (void)error;
+        if (acquireDelayMs > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(acquireDelayMs));
+        }
+        ++acquireCount;
+        return makeCapture();
+    }
+
+    std::atomic<int> acquireCount{0};
+    int acquireDelayMs = 0;
+    uint64_t nextId = 3000;
 };
 
 ScenarioResult runScenario(const std::string& name, sv::AppOptions options) {
@@ -490,6 +531,41 @@ void testFitAndHover() {
     }
 }
 
+void testExternalCaptureSource() {
+    auto fake = std::make_shared<FakeExternalSource>();
+    sv::AppOptions options;
+    options.captureSource = fake;
+    options.initialCapture = fake->makeCapture();
+    options.screenshotFrames = 3;
+    options.scheduledInputs = {{1, mouseMotion(1343.0f, 29.0f)}};
+    click(options.scheduledInputs, 1, 1343.0f, 29.0f);
+
+    const ScenarioResult r = runScenario("16_external_source_single", std::move(options));
+    CHECK(fake->acquireCount.load() == 1);
+    CHECK(!r.state.running);
+    CHECK(r.state.captureId == 3001);
+    CHECK(r.state.selected == 0);
+    CHECK(r.state.channelOffsets.size() == 2);
+    CHECK_NEAR(r.state.view.xMax, 0.008192, 1e-9);
+    CHECK_NEAR(r.state.view.spanY(), 2.4, 0.05); // 2 Vpp plus 10% padding
+
+    // Live run path: Run starts background acquisition; the worker's result is
+    // applied on a later frame without any synchronous acquire on the UI thread.
+    auto liveFake = std::make_shared<FakeExternalSource>();
+    liveFake->acquireDelayMs = 25;
+    sv::AppOptions liveOptions;
+    liveOptions.captureSource = liveFake;
+    liveOptions.initialCapture = liveFake->makeCapture();
+    liveOptions.screenshotFrames = 4;
+    liveOptions.scheduledInputs = {{1, mouseMotion(1436.0f, 29.0f)}};
+    click(liveOptions.scheduledInputs, 1, 1436.0f, 29.0f);
+    const ScenarioResult live = runScenario("17_external_source_run", std::move(liveOptions));
+    CHECK(live.state.running);
+    CHECK(liveFake->acquireCount.load() >= 1);
+    CHECK(live.state.captureId >= 3001);
+    CHECK(live.state.view.xMax == 0.008192);
+}
+
 } // namespace
 
 int main() {
@@ -513,6 +589,7 @@ int main() {
     testOverviewDragAndResize();
     testTransportAndChannelButtons();
     testFitAndHover();
+    testExternalCaptureSource();
 
     SDL_Quit();
 

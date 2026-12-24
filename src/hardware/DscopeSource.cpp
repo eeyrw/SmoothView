@@ -1,0 +1,603 @@
+#include "hardware/DscopeSource.hpp"
+
+#include <libusb-1.0/libusb.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "smoothview/core/Types.hpp"
+#include "smoothview/hardware/DscopeProtocol.hpp"
+
+namespace sv {
+namespace {
+
+using namespace dscope;
+
+constexpr int kChannels = 2;
+constexpr int kFirmwareReadSize = 2;
+constexpr int kHdlReadSize = 5;
+constexpr size_t kZeroInfoSize = 30;
+constexpr size_t kVgaInfoSize = 17;
+constexpr uint16_t kZeroBaseAddr = 0x40;
+constexpr uint16_t kZeroBigAddr = 0x20;
+constexpr uint16_t kZeroBigBase = static_cast<uint16_t>(kZeroBigAddr << 8);
+
+struct FrontendConfig {
+    uint16_t preoff = kDefaultPreoff;
+    uint16_t vposTrans = kDefaultVposTrans;
+    uint32_t vgain = 0;
+    bool fromEeprom = false;
+};
+
+int vdivIndex(uint16_t vdivMv) {
+    for (size_t i = 0; i < sizeof(kU2P20VgaTable) / sizeof(kU2P20VgaTable[0]); ++i) {
+        if (kU2P20VgaTable[i].vdivMv == vdivMv) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
+                                 (static_cast<uint16_t>(p[1]) << 8));
+}
+
+} // namespace
+
+struct DscopeSource::Impl {
+    libusb_context* context = nullptr;
+    libusb_device_handle* handle = nullptr;
+    DscopeConfig config;
+    uint32_t divider = 0;
+    uint64_t actualSamples = 0;
+    size_t bufferSize = 0;
+    uint32_t captureCounter = 2000;
+    std::array<FrontendConfig, kChannels> frontend{};
+
+    ~Impl() { close(); }
+
+    void close() {
+        if (handle) {
+            libusb_release_interface(handle, 0);
+            libusb_close(handle);
+            handle = nullptr;
+        }
+        if (context) {
+            libusb_exit(context);
+            context = nullptr;
+        }
+    }
+
+    bool openDevice(std::string& error) {
+        if (libusb_init(&context) < 0) {
+            error = "libusb_init failed";
+            return false;
+        }
+        handle = libusb_open_device_with_vid_pid(context, kVendorId, kU2P20ProductId);
+        if (!handle) {
+            error = "DSCope U2P20 (2a0e:0027) not found";
+            return false;
+        }
+        libusb_set_auto_detach_kernel_driver(handle, 1);
+        const int rc = libusb_claim_interface(handle, 0);
+        if (rc < 0) {
+            error = std::string("cannot claim USB interface: ") + libusb_error_name(rc) +
+                    " (is DSView using the device?)";
+            return false;
+        }
+        return true;
+    }
+
+    int ctlWrite(CtlDest dest, uint16_t offset, const void* data, uint8_t size) {
+        CtlWriteCommand command{};
+        command.header.dest = static_cast<uint8_t>(dest);
+        command.header.offset = offset;
+        command.header.size = size;
+        if (data && size > 0) {
+            std::memcpy(command.data, data, size);
+        }
+        return libusb_control_transfer(
+            handle,
+            static_cast<uint8_t>(static_cast<uint8_t>(LIBUSB_REQUEST_TYPE_VENDOR) |
+                                 static_cast<uint8_t>(LIBUSB_ENDPOINT_OUT)),
+            kRequestCtlWrite, 0, 0, reinterpret_cast<unsigned char*>(&command),
+            static_cast<int>(size + sizeof(CtlHeader)), 3000);
+    }
+
+    int ctlRead(CtlDest dest, uint16_t offset, void* data, uint8_t size) {
+        CtlHeader header{};
+        header.dest = static_cast<uint8_t>(dest);
+        header.offset = offset;
+        header.size = size;
+        int rc = libusb_control_transfer(
+            handle,
+            static_cast<uint8_t>(static_cast<uint8_t>(LIBUSB_REQUEST_TYPE_VENDOR) |
+                                 static_cast<uint8_t>(LIBUSB_ENDPOINT_OUT)),
+            kRequestCtlReadPrepare, 0, 0, reinterpret_cast<unsigned char*>(&header),
+            static_cast<int>(sizeof(header)), 3000);
+        if (rc < 0) {
+            return rc;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return libusb_control_transfer(
+            handle,
+            static_cast<uint8_t>(static_cast<uint8_t>(LIBUSB_REQUEST_TYPE_VENDOR) |
+                                 static_cast<uint8_t>(LIBUSB_ENDPOINT_IN)),
+            kRequestCtlRead, 0, 0, static_cast<unsigned char*>(data), size, 3000);
+    }
+
+    bool writeByte(CtlDest dest, uint8_t value) { return ctlWrite(dest, 0, &value, 1) >= 0; }
+
+    bool readByte(CtlDest dest, uint8_t& value) { return ctlRead(dest, 0, &value, 1) == 1; }
+
+    bool dsoCommand(uint64_t command) {
+        uint8_t payload[8];
+        for (int i = 0; i < 8; ++i) {
+            payload[i] = static_cast<uint8_t>(command >> (8 * i));
+        }
+        return ctlWrite(CtlDest::I2cDso, 0, payload, sizeof(payload)) >= 0;
+    }
+
+    bool pollHwBit(uint8_t bit, int timeoutMs, std::string& error) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline) {
+            uint8_t status = 0;
+            if (!readByte(CtlDest::HwStatus, status)) {
+                error = "failed to read HW_STATUS while polling";
+                return false;
+            }
+            if (status & bit) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        error = "timeout waiting for HW_STATUS bit " + std::to_string(bit);
+        return false;
+    }
+
+    bool bulkOut(const void* data, int length, std::string& error, int timeoutMs = 3000) {
+        int transferred = 0;
+        const int rc = libusb_bulk_transfer(
+            handle, kBulkOutEndpoint,
+            const_cast<unsigned char*>(static_cast<const unsigned char*>(data)), length,
+            &transferred, timeoutMs);
+        if (rc < 0) {
+            error = std::string("bulk OUT failed: ") + libusb_error_name(rc);
+            return false;
+        }
+        if (transferred != length) {
+            error = "bulk OUT short transfer: " + std::to_string(transferred) + "/" +
+                    std::to_string(length);
+            return false;
+        }
+        return true;
+    }
+
+    bool bulkIn(void* data, int length, int& transferred, std::string& error, int timeoutMs) {
+        transferred = 0;
+        const int rc = libusb_bulk_transfer(handle, kBulkInEndpoint,
+                                            static_cast<unsigned char*>(data), length, &transferred,
+                                            timeoutMs);
+        if (rc < 0) {
+            error = std::string("bulk IN failed: ") + libusb_error_name(rc);
+            return false;
+        }
+        return true;
+    }
+
+    bool programFpga(std::string& error) {
+        const std::string& path = config.bitstreamPath;
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::exists(path, ec)) {
+            error = "FPGA is not configured and no valid --bitstream was provided";
+            return false;
+        }
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file) {
+            error = "cannot open FPGA bitstream: " + path;
+            return false;
+        }
+        const std::streamsize size = file.tellg();
+        if (size <= 0 || size > 4 * 1024 * 1024) {
+            error = "invalid FPGA bitstream size";
+            return false;
+        }
+        file.seekg(0, std::ios::beg);
+        std::vector<uint8_t> bitstream(static_cast<size_t>(size));
+        if (!file.read(reinterpret_cast<char*>(bitstream.data()), size)) {
+            error = "failed to read FPGA bitstream";
+            return false;
+        }
+
+        if (!writeByte(CtlDest::ProgB, static_cast<uint8_t>(~kWrProgB)) ||
+            !writeByte(CtlDest::Led, static_cast<uint8_t>(~(kHwLedGreen | kHwLedRed))) ||
+            !writeByte(CtlDest::ProgB, kWrProgB)) {
+            error = "failed to drive PROG_B";
+            return false;
+        }
+        if (!pollHwBit(kHwFpgaInitB, 3000, error)) {
+            return false;
+        }
+        if (!writeByte(CtlDest::IntRdy, static_cast<uint8_t>(~kWrIntRdy))) {
+            error = "failed to lower INTRDY";
+            return false;
+        }
+        const uint32_t length = static_cast<uint32_t>(bitstream.size());
+        const uint8_t lengthBytes[3] = {static_cast<uint8_t>(length & 0xFF),
+                                        static_cast<uint8_t>((length >> 8) & 0xFF),
+                                        static_cast<uint8_t>((length >> 16) & 0xFF)};
+        if (ctlWrite(CtlDest::BulkWr, 0, lengthBytes, 3) < 0) {
+            error = "failed to send FPGA BULK_WR command";
+            return false;
+        }
+        if (!bulkOut(bitstream.data(), static_cast<int>(bitstream.size()), error)) {
+            return false;
+        }
+        if (!writeByte(CtlDest::IntRdy, kWrIntRdy)) {
+            error = "failed to raise INTRDY";
+            return false;
+        }
+        if (!pollHwBit(kHwGpifDone, 6000, error)) {
+            return false;
+        }
+        if (!writeByte(CtlDest::IntRdy, static_cast<uint8_t>(~kWrIntRdy))) {
+            error = "failed to lower INTRDY";
+            return false;
+        }
+        if (!pollHwBit(kHwFpgaDone, 6000, error)) {
+            return false;
+        }
+        return writeByte(CtlDest::Led, kHwLedGreen) && writeByte(CtlDest::WordWide, kWrWordWide);
+    }
+
+    bool loadFrontendConfig() {
+        const int index = vdivIndex(config.vdivMv);
+        for (int ch = 0; ch < kChannels; ++ch) {
+            FrontendConfig& fe = frontend[static_cast<size_t>(ch)];
+            fe.preoff = kDefaultPreoff;
+            fe.vposTrans = kDefaultVposTrans;
+            fe.vgain = vgainForVdiv(config.vdivMv);
+            fe.fromEeprom = false;
+            if (index < 0) {
+                continue;
+            }
+            const uint16_t zeroAddr = static_cast<uint16_t>(kZeroBaseAddr + ch * (kZeroInfoSize + kVgaInfoSize));
+            const uint16_t vgaAddr = static_cast<uint16_t>(zeroAddr + kZeroInfoSize);
+            uint8_t zeroInfo[kZeroInfoSize] = {};
+            uint8_t vgaInfo[kVgaInfoSize] = {};
+            if (ctlRead(CtlDest::Nvm, static_cast<uint16_t>(kZeroBigBase + zeroAddr), zeroInfo,
+                        static_cast<uint8_t>(sizeof(zeroInfo))) != static_cast<int>(sizeof(zeroInfo)) ||
+                zeroInfo[0] != zeroAddr) {
+                continue;
+            }
+            if (ctlRead(CtlDest::Nvm, static_cast<uint16_t>(kZeroBigBase + vgaAddr), vgaInfo,
+                        static_cast<uint8_t>(sizeof(vgaInfo))) != static_cast<int>(sizeof(vgaInfo)) ||
+                vgaInfo[0] != vgaAddr) {
+                continue;
+            }
+            const uint16_t preoff = readLe16(zeroInfo + 1 + 2 * index);
+            const uint16_t vposTrans = readLe16(zeroInfo + 19);
+            const uint32_t vgain = static_cast<uint32_t>(readLe16(vgaInfo + 1 + 2 * index)) << 8;
+            if (vposTrans == 0 || vgain == 0) {
+                continue;
+            }
+            fe.preoff = preoff;
+            fe.vposTrans = vposTrans;
+            fe.vgain = vgain;
+            fe.fromEeprom = true;
+        }
+        return frontend[0].fromEeprom || frontend[1].fromEeprom;
+    }
+
+    bool configureDso(std::string& error) {
+        auto run = [&](uint64_t command, const char* what) {
+            if (!dsoCommand(command)) {
+                error = std::string("DSO command failed: ") + what;
+                return false;
+            }
+            return true;
+        };
+
+        if (!writeByte(CtlDest::Stop, 0)) {
+            error = "STOP command failed";
+            return false;
+        }
+        const uint8_t zero = 0;
+        if (ctlWrite(CtlDest::I2cReg, 0x70, &zero, 1) < 0) {
+            error = "failed to clear CTR0";
+            return false;
+        }
+        if (!run(0xA5A5A500ULL, "sync")) {
+            return false;
+        }
+        for (int ch = 0; ch < kChannels; ++ch) {
+            // Two-channel mode, DC coupling.
+            if (!run(0x0E00ULL + (static_cast<uint64_t>(ch) << 7) + 0x100ULL, "enable/coupling")) {
+                return false;
+            }
+        }
+        if (!writeByte(CtlDest::DsoEn0, kCh0Enable) || !writeByte(CtlDest::DsoEn1, kCh1Enable)) {
+            error = "failed to enable analog channels";
+            return false;
+        }
+        for (int ch = 0; ch < kChannels; ++ch) {
+            const FrontendConfig& fe = frontend[static_cast<size_t>(ch)];
+            if (fe.vgain == 0) {
+                error = "unsupported vertical scale for DSCope U2P20";
+                return false;
+            }
+            if (!run(0x08ULL + (static_cast<uint64_t>(ch) << 7) + fe.vgain, "vdiv") ||
+                !run(makeOffsetCommand(ch, config.offset, fe.vposTrans, fe.preoff), "offset")) {
+                return false;
+            }
+        }
+        if (!run(0x18ULL + (static_cast<uint64_t>(divider) << 8), "samplerate") ||
+            !run(0x20ULL, "trigger position") || !run(0x28ULL, "trigger slope") ||
+            !run(0x30ULL, "trigger source") ||
+            !run(0x38ULL + (static_cast<uint64_t>(kDefaultTriggerValue) << 8) +
+                     (static_cast<uint64_t>(kDefaultTriggerValue) << 16),
+                 "trigger value") ||
+            !run(0x40ULL + (8ULL << 8), "trigger margin") || !run(0x58ULL, "trigger holdoff")) {
+            return false;
+        }
+        return true;
+    }
+
+    DslSetting buildSetting() const {
+        DslSetting setting{};
+        setting.sync = 0xF5A5F5A5u;
+        setting.modeHeader = 0x0001;
+        setting.mode = 0x0010; // DSO, trigger disabled
+        setting.dividerHeader = 0x0102;
+        setting.divL = static_cast<uint16_t>(divider & 0xFFFFu);
+        setting.divH = static_cast<uint16_t>(divider >> 16);
+        setting.countHeader = 0x0302;
+        const uint64_t count = actualSamples >> 4; // channel_mode.num / ch_num == 1
+        setting.cntL = static_cast<uint16_t>(count & 0xFFFFu);
+        setting.cntH = static_cast<uint16_t>(count >> 16);
+        setting.trigPosHeader = 0x0502;
+        setting.trigGlbHeader = 0x0701;
+        setting.trigGlb = 0x0200; // 2 channels, 0 trigger stages
+        setting.dsoCountHeader = 0x0802;
+        const uint64_t dsoCount = config.samplesPerChannel;
+        setting.dsoCntL = static_cast<uint16_t>(dsoCount & 0xFFFFu);
+        setting.dsoCntH = static_cast<uint16_t>(dsoCount >> 16);
+        setting.chEnHeader = 0x0A02;
+        setting.chEnL = 0x0003;
+        setting.fgainHeader = 0x0C01;
+        setting.trigHeader = 0x40A0;
+        setting.trigMask0[0] = 0x0003;
+        setting.trigMask1[0] = 0x0003;
+        setting.trigLogic0[0] = 2;
+        setting.trigLogic1[0] = 2;
+        for (int i = 1; i < kTriggerStages; ++i) {
+            setting.trigMask0[i] = 0xFFFF;
+            setting.trigMask1[i] = 0xFFFF;
+            setting.trigLogic0[i] = 2;
+            setting.trigLogic1[i] = 2;
+        }
+        setting.endSync = 0xFA5AFA5Au;
+        return setting;
+    }
+
+    bool arm(std::string& error) {
+        if (!writeByte(CtlDest::WordWide, kWrWordWide)) {
+            error = "WORDWIDE failed";
+            return false;
+        }
+        const uint32_t armSize = static_cast<uint32_t>(sizeof(DslSetting) / sizeof(uint16_t));
+        const uint8_t lengthBytes[3] = {static_cast<uint8_t>(armSize & 0xFF),
+                                        static_cast<uint8_t>((armSize >> 8) & 0xFF),
+                                        static_cast<uint8_t>((armSize >> 16) & 0xFF)};
+        if (ctlWrite(CtlDest::BulkWr, 0, lengthBytes, 3) < 0) {
+            error = "ARM BULK_WR command failed";
+            return false;
+        }
+        if (!pollHwBit(kHwSysClr, 2000, error)) {
+            return false;
+        }
+        const DslSetting setting = buildSetting();
+        if (!bulkOut(&setting, static_cast<int>(sizeof(setting)), error)) {
+            return false;
+        }
+        if (!writeByte(CtlDest::IntRdy, kWrIntRdy)) {
+            error = "failed to raise INTRDY";
+            return false;
+        }
+        uint8_t status = 0;
+        if (!readByte(CtlDest::HwStatus, status) || !(status & kHwGpifDone)) {
+            error = "GPIF_DONE not set after ARM";
+            return false;
+        }
+        return true;
+    }
+
+    std::shared_ptr<Capture> acquire(std::string& error) {
+        if (!configureDso(error)) {
+            return nullptr;
+        }
+        if (!arm(error)) {
+            return nullptr;
+        }
+        // Reference driver re-sends vertical scale/offset after ARM.
+        for (int ch = 0; ch < kChannels; ++ch) {
+            const FrontendConfig& fe = frontend[static_cast<size_t>(ch)];
+            dsoCommand(0x08ULL + (static_cast<uint64_t>(ch) << 7) + fe.vgain);
+            dsoCommand(makeOffsetCommand(ch, config.offset, fe.vposTrans, fe.preoff));
+        }
+
+        std::vector<uint8_t> triggerBuffer(kUsb2HeaderSize, 0);
+        std::vector<uint8_t> data(bufferSize, 0);
+        if (!writeByte(CtlDest::Start, 0)) {
+            error = "START command failed";
+            return nullptr;
+        }
+        int got = 0;
+        if (!bulkIn(triggerBuffer.data(), static_cast<int>(triggerBuffer.size()), got, error, 5000)) {
+            return nullptr;
+        }
+        TriggerPosition trigger{};
+        std::memcpy(&trigger, triggerBuffer.data(), sizeof(trigger));
+        if (got < static_cast<int>(sizeof(TriggerPosition)) || trigger.checkId != kTriggerCheckId) {
+            error = "invalid trigger header";
+            return nullptr;
+        }
+        if (!bulkIn(data.data(), static_cast<int>(data.size()), got, error, 10000)) {
+            return nullptr;
+        }
+
+        const DsoMetadata metadata =
+            parseMetadata(data.data(), static_cast<size_t>(got), actualSamples, kChannels);
+        if (!metadata.valid) {
+            error = "invalid DSO metadata packet";
+            return nullptr;
+        }
+        if (metadata.sampleDivider != divider) {
+            error = "sample divider mismatch (packet " + std::to_string(metadata.sampleDivider) +
+                    ", expected " + std::to_string(divider) + ")";
+            return nullptr;
+        }
+        const uint64_t sampleCount = decodedSampleCount(metadata, config.samplesPerChannel, kChannels);
+        const uint64_t firstSample = metadata.triggerOffset;
+        const uint64_t payloadBytes = actualSamples * 2;
+        if (sampleCount == 0 || (firstSample + sampleCount) * 2 > payloadBytes ||
+            (firstSample + sampleCount) * 2 > static_cast<uint64_t>(got)) {
+            error = "decoded samples out of range";
+            return nullptr;
+        }
+
+        auto capture = std::make_shared<Capture>();
+        capture->id = ++captureCounter;
+        capture->sourceName = "DSCope U2P20";
+        capture->sampleRate = static_cast<double>(config.sampleRateHz);
+        capture->channels.resize(kChannels);
+
+        char vdivText[32];
+        if (config.vdivMv >= 1000) {
+            std::snprintf(vdivText, sizeof(vdivText), "%.3f V/div",
+                          static_cast<double>(config.vdivMv) / 1000.0);
+        } else {
+            std::snprintf(vdivText, sizeof(vdivText), "%u mV/div", config.vdivMv);
+        }
+        const Color colors[kChannels] = {Color::fromHex(0x4DD9FF), Color::fromHex(0xFFB454)};
+        for (int ch = 0; ch < kChannels; ++ch) {
+            Channel& channel = capture->channels[static_cast<size_t>(ch)];
+            channel.name = "CH" + std::to_string(ch);
+            channel.subtitle = "DSCope input " + std::to_string(ch) + " \xC2\xB7 " + vdivText;
+            channel.color = colors[ch];
+            channel.enabled = true;
+            channel.offset = 0.0;
+            channel.samples.resize(static_cast<size_t>(sampleCount));
+        }
+
+        const float scale = voltageScaleVoltsPerCount(config.vdivMv);
+        const int zero0 = metadata.hwOffset0;
+        const int zero1 = metadata.hwOffset1;
+        for (uint64_t i = 0; i < sampleCount; ++i) {
+            const size_t base = static_cast<size_t>(2 * (firstSample + i));
+            const int raw0 = data[base];
+            const int raw1 = data[base + 1];
+            // DSView conversion: (hw_offset - raw) * vdiv * 10 / (ref_max-ref_min).
+            capture->channels[0].samples[static_cast<size_t>(i)] =
+                static_cast<float>((zero0 - raw0) * scale);
+            capture->channels[1].samples[static_cast<size_t>(i)] =
+                static_cast<float>((zero1 - raw1) * scale);
+        }
+        return capture;
+    }
+};
+
+DscopeSource::DscopeSource(DscopeConfig config) : config_(std::move(config)) {}
+
+DscopeSource::~DscopeSource() = default;
+
+bool DscopeSource::open(std::string* errorOut) {
+    std::string localError;
+    std::string& error = errorOut ? *errorOut : localError;
+    if (opened_) {
+        return true;
+    }
+    impl_ = std::make_unique<Impl>();
+    impl_->config = config_;
+    if (!impl_->openDevice(error)) {
+        impl_.reset();
+        return false;
+    }
+
+    uint8_t firmware[kFirmwareReadSize] = {0, 0};
+    if (impl_->ctlRead(CtlDest::FwVersion, 0, firmware, kFirmwareReadSize) != kFirmwareReadSize ||
+        firmware[0] != kRequiredFirmwareMajor) {
+        error = "unsupported DSCope firmware " + std::to_string(firmware[0]) + "." +
+                std::to_string(firmware[1]) + " (need major " +
+                std::to_string(kRequiredFirmwareMajor) + ")";
+        impl_.reset();
+        return false;
+    }
+
+    uint8_t status = 0;
+    if (!impl_->readByte(CtlDest::HwStatus, status)) {
+        error = "cannot read HW_STATUS";
+        impl_.reset();
+        return false;
+    }
+    if (!(status & kHwFpgaDone)) {
+        if (!impl_->programFpga(error)) {
+            impl_.reset();
+            return false;
+        }
+        if (!impl_->readByte(CtlDest::HwStatus, status) || !(status & kHwFpgaDone)) {
+            error = "FPGA configuration did not complete";
+            impl_.reset();
+            return false;
+        }
+    }
+
+    uint8_t hdl[kHdlReadSize] = {};
+    if (impl_->ctlRead(CtlDest::I2cStatus, 0, hdl, kHdlReadSize) != kHdlReadSize ||
+        hdl[kHdlVersionAddr] != kExpectedHdlVersion) {
+        error = "HDL version mismatch (got 0x" + std::to_string(hdl[kHdlVersionAddr]) +
+                ", need 0x0E)";
+        impl_.reset();
+        return false;
+    }
+
+    if (!impl_->loadFrontendConfig()) {
+        std::fprintf(stderr,
+                     "SmoothView: EEPROM calibration unavailable, using default DSCope "
+                     "front-end tables\n");
+    }
+
+    impl_->divider = computeSampleDivider(static_cast<uint64_t>(kDsoModeMaxSampleRateHz),
+                                          config_.sampleRateHz, kChannels);
+    if (impl_->divider == 0) {
+        error = "invalid sample rate";
+        impl_.reset();
+        return false;
+    }
+    impl_->actualSamples = (config_.samplesPerChannel + 1023ULL) & ~1023ULL;
+    impl_->bufferSize = static_cast<size_t>(
+        alignUp(impl_->actualSamples * 2 + kUsb2HeaderSize, 512));
+    opened_ = true;
+    return true;
+}
+
+std::shared_ptr<Capture> DscopeSource::acquire(std::string* errorOut) {
+    std::string localError;
+    std::string& error = errorOut ? *errorOut : localError;
+    if (!opened_ || !impl_) {
+        error = "DSCope device is not open";
+        return nullptr;
+    }
+    return impl_->acquire(error);
+}
+
+} // namespace sv

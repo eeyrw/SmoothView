@@ -2,6 +2,7 @@
 #include <SDL3/SDL_main.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,10 +11,13 @@
 
 #include "app/App.hpp"
 #include "render/sdl/SdlRenderBackend.hpp"
+#ifdef SMOOTHVIEW_HAVE_LIBUSB
+#include "hardware/DscopeSource.hpp"
+#endif
 
 namespace {
 
-constexpr const char* kVersion = "0.1.0";
+constexpr const char* kVersion = "0.2.0";
 
 struct CommandLine {
     int width = 1500;
@@ -22,6 +26,14 @@ struct CommandLine {
     bool startPaused = false;
     std::string screenshotPath;
     int screenshotFrames = 2;
+    int screenshotDelayMs = 0;
+
+    std::string source = "demo";
+    std::string bitstreamPath;
+    uint64_t sampleRateHz = 1'000'000;
+    uint64_t samplesPerChannel = 8192;
+    int vdivMv = 1000;
+    int offset = 128;
 };
 
 void printUsage() {
@@ -33,8 +45,15 @@ void printUsage() {
         "  --height N                Initial window height (default 940)\n"
         "  --allow-software          Allow SDL's software renderer as a last resort\n"
         "  --paused                  Start with acquisition paused\n"
+        "  --source NAME             Capture source: demo (default) or dscope\n"
+        "  --bitstream PATH          Vendor DSCope FPGA bitstream (needed if FPGA is unconfigured)\n"
+        "  --rate HZ                 DSCope sample rate per channel (default 1000000)\n"
+        "  --samples N               DSCope samples per channel (default 8192, multiple of 1024)\n"
+        "  --vdiv MV                 DSCope vertical scale in mV/div (default 1000)\n"
+        "  --offset N                DSCope front-end offset code 0..255 (default 128)\n"
         "  --screenshot FILE.bmp     Render the UI, save a BMP screenshot and exit\n"
         "  --frames N                Frames to render before --screenshot (default 2)\n"
+        "  --screenshot-delay-ms N   Keep the loop paced for N ms before screenshotting\n"
         "  --version                 Print version and exit\n"
         "  --help                    Show this help\n"
         "\n"
@@ -69,6 +88,25 @@ bool parseInt(const char* text, int& out) {
     return true;
 }
 
+bool parseU64(const char* text, uint64_t& out) {
+    if (!text || !*text) {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0') {
+        return false;
+    }
+    out = static_cast<uint64_t>(value);
+    return true;
+}
+
+bool isSupportedVdiv(uint64_t mv) {
+    return mv == 10 || mv == 20 || mv == 50 || mv == 100 || mv == 200 || mv == 500 ||
+           mv == 1000 || mv == 2000;
+}
+
 bool parseArgs(int argc, char** argv, CommandLine& options) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -85,7 +123,9 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
         } else if (arg == "--paused") {
             options.startPaused = true;
         } else if (arg == "--width" || arg == "--height" || arg == "--frames" ||
-                   arg == "--screenshot") {
+                   arg == "--screenshot" || arg == "--screenshot-delay-ms" ||
+                   arg == "--source" || arg == "--bitstream" || arg == "--rate" ||
+                   arg == "--samples" || arg == "--vdiv" || arg == "--offset") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "SmoothView: %s requires a value\n", arg.c_str());
                 return false;
@@ -93,7 +133,12 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
             const char* value = argv[++i];
             if (arg == "--screenshot") {
                 options.screenshotPath = value;
-            } else {
+            } else if (arg == "--source") {
+                options.source = value;
+            } else if (arg == "--bitstream") {
+                options.bitstreamPath = value;
+            } else if (arg == "--width" || arg == "--height" || arg == "--frames" ||
+                       arg == "--screenshot-delay-ms") {
                 int number = 0;
                 if (!parseInt(value, number)) {
                     std::fprintf(stderr, "SmoothView: invalid value for %s: %s\n", arg.c_str(),
@@ -104,8 +149,26 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
                     options.width = number;
                 } else if (arg == "--height") {
                     options.height = number;
-                } else {
+                } else if (arg == "--frames") {
                     options.screenshotFrames = number;
+                } else {
+                    options.screenshotDelayMs = number;
+                }
+            } else {
+                uint64_t number = 0;
+                if (!parseU64(value, number)) {
+                    std::fprintf(stderr, "SmoothView: invalid value for %s: %s\n", arg.c_str(),
+                                 value);
+                    return false;
+                }
+                if (arg == "--rate") {
+                    options.sampleRateHz = number;
+                } else if (arg == "--samples") {
+                    options.samplesPerChannel = number;
+                } else if (arg == "--vdiv") {
+                    options.vdivMv = static_cast<int>(number);
+                } else {
+                    options.offset = static_cast<int>(number);
                 }
             }
         } else {
@@ -116,6 +179,31 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
     if (options.width < 800 || options.height < 600) {
         std::fprintf(stderr, "SmoothView: window size must be at least 800x600\n");
         return false;
+    }
+    if (options.source != "demo" && options.source != "dscope") {
+        std::fprintf(stderr, "SmoothView: --source must be 'demo' or 'dscope'\n");
+        return false;
+    }
+    if (options.source == "dscope") {
+        if (options.sampleRateHz < 10'000 || options.sampleRateHz > 100'000'000) {
+            std::fprintf(stderr, "SmoothView: --rate must be between 10 kHz and 100 MHz\n");
+            return false;
+        }
+        if (options.samplesPerChannel < 1024 || options.samplesPerChannel % 1024 != 0 ||
+            options.samplesPerChannel > 4'000'000) {
+            std::fprintf(stderr,
+                         "SmoothView: --samples must be a multiple of 1024 in [1024, 4000000]\n");
+            return false;
+        }
+        if (!isSupportedVdiv(static_cast<uint64_t>(options.vdivMv))) {
+            std::fprintf(stderr,
+                         "SmoothView: --vdiv must be one of 10,20,50,100,200,500,1000,2000\n");
+            return false;
+        }
+        if (options.offset < 0 || options.offset > 255) {
+            std::fprintf(stderr, "SmoothView: --offset must be in [0, 255]\n");
+            return false;
+        }
     }
     return true;
 }
@@ -161,16 +249,56 @@ int main(int argc, char** argv) {
     }
 
     std::printf("SmoothView %s | renderer: %s\n", kVersion, backend->driverDetails().c_str());
-    std::fflush(stdout);
-
-    if (!screenshotMode) {
-        SDL_ShowWindow(window);
-    }
 
     sv::AppOptions appOptions;
     appOptions.screenshotPath = options.screenshotPath;
     appOptions.screenshotFrames = options.screenshotFrames;
+    appOptions.screenshotDelayMs = options.screenshotDelayMs;
     appOptions.startPaused = options.startPaused;
+
+    if (options.source == "dscope") {
+#ifdef SMOOTHVIEW_HAVE_LIBUSB
+        sv::DscopeConfig config;
+        config.bitstreamPath = options.bitstreamPath;
+        config.sampleRateHz = options.sampleRateHz;
+        config.samplesPerChannel = options.samplesPerChannel;
+        config.vdivMv = static_cast<uint16_t>(options.vdivMv);
+        config.offset = static_cast<uint16_t>(options.offset);
+        auto source = std::make_shared<sv::DscopeSource>(config);
+        std::string sourceError;
+        if (!source->open(&sourceError)) {
+            std::fprintf(stderr, "SmoothView: DSCope unavailable: %s\n", sourceError.c_str());
+            std::fprintf(stderr, "SmoothView: falling back to the demo source\n");
+        } else {
+            auto first = source->acquire(&sourceError);
+            if (!first) {
+                std::fprintf(stderr, "SmoothView: DSCope capture failed: %s\n",
+                             sourceError.c_str());
+                std::fprintf(stderr, "SmoothView: falling back to the demo source\n");
+            } else {
+                appOptions.captureSource = source;
+                appOptions.initialCapture = first;
+                std::printf("Source: DSCope U2P20 | %llu Sa/s | %llu samples/ch | %d mV/div | "
+                            "offset %d\n",
+                            static_cast<unsigned long long>(config.sampleRateHz),
+                            static_cast<unsigned long long>(config.samplesPerChannel),
+                            config.vdivMv, config.offset);
+                std::printf("Note: EEPROM front-end tables are used when available; automatic zero "
+                            "tuning is not applied yet (voltage accuracy experimental).\n");
+            }
+        }
+#else
+        std::fprintf(stderr,
+                     "SmoothView: built without libusb-1.0; --source dscope is unavailable, "
+                     "falling back to demo\n");
+#endif
+    }
+
+    std::fflush(stdout);
+    std::fflush(stderr);
+    if (!screenshotMode) {
+        SDL_ShowWindow(window);
+    }
 
     int exitCode = 0;
     try {
@@ -180,6 +308,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SmoothView: fatal: %s\n", ex.what());
         exitCode = 1;
     }
+
+    appOptions.captureSource.reset();
+    appOptions.initialCapture.reset();
 
     if (exitCode == 0 && screenshotMode) {
         std::printf("Screenshot saved to %s\n", options.screenshotPath.c_str());

@@ -73,7 +73,8 @@ inline constexpr uint16_t kRefMin = 10;
 inline constexpr uint16_t kRefMax = 245;
 inline constexpr uint16_t kDefaultVposTrans = 930;
 inline constexpr uint16_t kDefaultPreoff = 60;
-inline constexpr uint16_t kOffsetMax = 1023;
+inline constexpr uint16_t kOffsetMax = 255;
+inline constexpr uint16_t kDefaultOffset = 128;
 inline constexpr uint16_t kDefaultTriggerValue = 128;
 
 inline constexpr double kDsoModeMaxSampleRateHz = 200'000'000.0;
@@ -194,6 +195,7 @@ float voltageScaleVoltsPerCount(uint16_t vdivMv, uint16_t vFactor = 1);
 uint32_t computeSampleDivider(uint64_t maxSamplerateHz, uint64_t sampleRateHz, int channels);
 
 /// Returns the low 48-bit field (pwm_off + preoff) placed in the offset command.
+/// `offset` is an 8-bit-range code: pwm_off = offset / 255 * vposTrans.
 uint64_t computeOffsetLow(uint16_t offset, uint16_t vposTrans = kDefaultVposTrans,
                           uint16_t preoff = kDefaultPreoff, double combCompensate = 0.0);
 

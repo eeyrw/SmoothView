@@ -170,10 +170,15 @@ void testDscopeProtocol() {
     CHECK(computeSampleDivider(200'000'000, 50'000'000, 2) == 2u);
     CHECK(computeSampleDivider(200'000'000, 0, 2) == 0u);
 
-    CHECK(computeOffsetLow(512, 930, 60) == 525u);
-    CHECK(computeOffsetLow(245, 920, 50) == 50u + 220u);
-    CHECK(makeOffsetCommand(0, 512, 930, 60) == 0x2000000020D10ULL);
-    CHECK(makeOffsetCommand(1, 512, 930, 60) == 0x2000000020D90ULL);
+    CHECK(computeOffsetLow(128, 930, 60) == 526u);
+    CHECK(makeOffsetCommand(0, 128, 930, 60) ==
+          (0x10ULL + ((((128ULL << 32) + 526ULL)) << 8)));
+    CHECK(computeOffsetLow(512, 930, 60) == 1927u);
+    CHECK(computeOffsetLow(245, 920, 50) == 933u);
+    CHECK(makeOffsetCommand(0, 512, 930, 60) ==
+          (0x10ULL + ((((512ULL << 32) + 1927ULL)) << 8)));
+    CHECK(makeOffsetCommand(1, 512, 930, 60) ==
+          (0x80ULL + 0x10ULL + ((((512ULL << 32) + 1927ULL)) << 8)));
 
     // Synthetic two-channel packet with 65536 samples per channel.
     const uint64_t actualSamples = 65536;

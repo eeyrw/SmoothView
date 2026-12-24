@@ -35,7 +35,7 @@ struct Options {
     uint64_t sampleRateHz = 1'000'000;
     uint64_t samples = 65'536;
     uint16_t vdivMv = 1000;
-    uint16_t offset = 512;
+    uint16_t offset = 128;
     std::string csvPath;
 };
 
@@ -46,7 +46,7 @@ void printUsage(const char* argv0) {
         "  --rate HZ          Sample rate per channel (default 1000000; 10 kHz..100 MHz)\n"
         "  --samples N        Samples per channel (default 65536; multiple of 1024)\n"
         "  --vdiv MV          Vertical scale in mV/div (10..2000, default 1000)\n"
-        "  --offset N         Front-end offset argument (default 512, experimental)\n"
+        "  --offset N         Front-end offset argument (10..245, default 128)\n"
         "  --csv PATH         Write raw interleaved samples as CSV\n"
         "  --help\n",
         argv0);
@@ -620,10 +620,12 @@ int main(int argc, char** argv) {
         std::printf("Channel %d: raw min=%u max=%u mean=%.2f rms=%.2f transitions=%llu",
                     channel, lo, hi, mean, rms, static_cast<unsigned long long>(transitions));
         if (edges.size() >= 3) {
-            const double periodSamples =
+            // Consecutive edges of a square wave are half a period apart, so the
+            // full-period estimate is twice the average edge spacing.
+            const double spacingSamples =
                 static_cast<double>(edges.back() - edges.front()) / static_cast<double>(edges.size() - 1);
-            std::printf(" edge_period=%.1f samples (~%.3f Hz)", periodSamples,
-                        static_cast<double>(options.sampleRateHz) / periodSamples);
+            std::printf(" edge_spacing=%.1f samples (~%.3f Hz square)", spacingSamples,
+                        0.5 * static_cast<double>(options.sampleRateHz) / spacingSamples);
         }
         std::printf("\n");
     };

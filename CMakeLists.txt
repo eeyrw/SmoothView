@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 
@@ -14,6 +14,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(SMOOTHVIEW_BUILD_TESTS "Build SmoothView unit tests" ON)
+option(SMOOTHVIEW_ENABLE_HARDWARE_SOURCE "Build the DSCope USB acquisition source when libusb-1.0 is available" ON)
 option(SMOOTHVIEW_BUILD_HARDWARE_PROBE "Build the optional DSCope USB protocol probe (requires libusb-1.0)" ON)
 
 # Optional project-local development prefix. This keeps the repository clean
@@ -36,6 +37,20 @@ endfunction()
 
 find_package(SDL3 CONFIG REQUIRED)
 find_package(SDL3_ttf CONFIG REQUIRED)
+
+set(SMOOTHVIEW_LIBUSB_FOUND OFF)
+if(SMOOTHVIEW_ENABLE_HARDWARE_SOURCE OR SMOOTHVIEW_BUILD_HARDWARE_PROBE)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
+        if(LIBUSB_FOUND)
+            set(SMOOTHVIEW_LIBUSB_FOUND ON)
+        endif()
+    endif()
+endif()
+if(NOT SMOOTHVIEW_LIBUSB_FOUND)
+    message(STATUS "SmoothView: libusb-1.0 not found; DSCope USB source and dscope_probe are disabled")
+endif()
 
 add_library(smoothview_core STATIC
     src/waveform/Waveform.cpp
@@ -86,23 +101,22 @@ target_include_directories(SmoothView PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(SmoothView PRIVATE smoothview_ui)
 smoothview_enable_warnings(SmoothView)
 
+if(SMOOTHVIEW_LIBUSB_FOUND)
+    message(STATUS "SmoothView: DSCope USB source enabled (libusb ${LIBUSB_VERSION})")
+    target_sources(SmoothView PRIVATE src/hardware/DscopeSource.cpp)
+    target_compile_definitions(SmoothView PRIVATE SMOOTHVIEW_HAVE_LIBUSB=1)
+    target_link_libraries(SmoothView PRIVATE PkgConfig::LIBUSB)
+endif()
+
 include(GNUInstallDirs)
 install(TARGETS SmoothView RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
-if(SMOOTHVIEW_BUILD_HARDWARE_PROBE)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(LIBUSB QUIET IMPORTED_TARGET libusb-1.0)
-    endif()
-    if(LIBUSB_FOUND)
-        message(STATUS "SmoothView: building optional dscope_probe (libusb ${LIBUSB_VERSION})")
-        add_executable(dscope_probe tools/dscope_probe.cpp)
-        target_link_libraries(dscope_probe PRIVATE smoothview_core PkgConfig::LIBUSB)
-        smoothview_enable_warnings(dscope_probe)
-        install(TARGETS dscope_probe RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    else()
-        message(STATUS "SmoothView: libusb-1.0 not found, dscope_probe will not be built")
-    endif()
+if(SMOOTHVIEW_BUILD_HARDWARE_PROBE AND SMOOTHVIEW_LIBUSB_FOUND)
+    message(STATUS "SmoothView: building optional dscope_probe (libusb ${LIBUSB_VERSION})")
+    add_executable(dscope_probe tools/dscope_probe.cpp)
+    target_link_libraries(dscope_probe PRIVATE smoothview_core PkgConfig::LIBUSB)
+    smoothview_enable_warnings(dscope_probe)
+    install(TARGETS dscope_probe RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
 if(SMOOTHVIEW_BUILD_TESTS)
