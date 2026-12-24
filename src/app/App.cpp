@@ -1083,8 +1083,9 @@ void App::drawTriggerPanel(const Layout& layout) {
     const float sourceY = area.y + 42.0f;
     for (int i = 0; i < 5; ++i) {
         const Rect chip{cx, sourceY - chipH * 0.5f, sourceWidths[i], chipH};
+        const bool usable = triggerSourceUsable(static_cast<TriggerSource>(i));
         drawChoiceChip(chip, sourceLabels[i], static_cast<int>(request_.trigger.source) == i,
-                       Action::SetTriggerSource, i, theme::accent);
+                       Action::SetTriggerSource, i, theme::accent, usable);
         cx += sourceWidths[i] + gap;
     }
 
@@ -2209,7 +2210,7 @@ void App::drawTextButton(const Rect& rect, std::string_view label, Action action
 }
 
 void App::drawChoiceChip(const Rect& rect, std::string_view label, bool active, Action action,
-                         int channel, Color accent) {
+                         int channel, Color accent, bool enabled) {
     const ButtonVisual visual = buttonVisual(rect, action, channel);
     Color fill;
     Color textColor;
@@ -2217,6 +2218,9 @@ void App::drawChoiceChip(const Rect& rect, std::string_view label, bool active, 
         // Solid accent block with dark ink: no outline and no translucent fill.
         fill = accent;
         textColor = theme::accentInk;
+    } else if (!enabled) {
+        fill = theme::button;
+        textColor = theme::textFaint;
     } else {
         fill = visual.pressed ? theme::buttonPressed
                               : (visual.hovered ? theme::buttonHover : theme::button);
@@ -2225,7 +2229,9 @@ void App::drawChoiceChip(const Rect& rect, std::string_view label, bool active, 
     backend_.fillRoundedRect(rect, 3.0f, fill);
     drawCaps(label, rect.centerX(), rect.centerY() + 0.5f, 8.1f, textColor, FontWeight::SemiBold,
              HAlign::Center, VAlign::Middle, 0.85f);
-    addTarget(action, rect, channel);
+    if (enabled) {
+        addTarget(action, rect, channel);
+    }
 }
 
 void App::drawChip(const Rect& rect, std::string_view label, Color dotColor, Color textColor,
@@ -2517,6 +2523,20 @@ double App::triggerChannelOffset() const {
     return capture_->channels[static_cast<size_t>(index)].offset;
 }
 
+bool App::triggerSourceUsable(TriggerSource source) const {
+    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+    switch (source) {
+    case TriggerSource::Auto: return true;
+    case TriggerSource::Ch0: return (mask & 0x01u) != 0;
+    case TriggerSource::Ch1: return (mask & 0x02u) != 0;
+    case TriggerSource::Ch0AndCh1:
+    case TriggerSource::Ch0OrCh1:
+        return mask == 0x03u;
+    default:
+        return false;
+    }
+}
+
 void App::recomputeSpectrum() {
     spectrumDirty_ = false;
     if (!capture_ || selected_ < 0 ||
@@ -2695,6 +2715,11 @@ void App::setCaptureMode(uint8_t mask) {
         return;
     }
     request_.channelMask = mask;
+    if (!triggerSourceUsable(request_.trigger.source)) {
+        // DSView blocks trigger sources that reference disabled channels. Fall
+        // back to free-running AUTO instead of letting the hardware time out.
+        request_.trigger.source = TriggerSource::Auto;
+    }
     if (capture_) {
         const char* wanted = mask == 0x01 ? "CH0" : (mask == 0x02 ? "CH1" : nullptr);
         if (wanted) {
@@ -3430,7 +3455,11 @@ void App::activateTarget(const HitTarget& target) {
         break;
     case Action::SetTriggerSource:
         if (target.channel >= 0 && target.channel <= static_cast<int>(TriggerSource::Ch0OrCh1)) {
-            request_.trigger.source = static_cast<TriggerSource>(target.channel);
+            const TriggerSource source = static_cast<TriggerSource>(target.channel);
+            if (!triggerSourceUsable(source)) {
+                break;
+            }
+            request_.trigger.source = source;
             markConfigChanged(true);
         }
         break;

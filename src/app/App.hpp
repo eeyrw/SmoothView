@@ -202,7 +202,7 @@ private:
     void drawTextButton(const Rect& rect, std::string_view label, Action action, bool primary,
                         int channel = -1);
     void drawChoiceChip(const Rect& rect, std::string_view label, bool active, Action action,
-                        int channel, Color accent);
+                        int channel, Color accent, bool enabled = true);
     void addTarget(Action action, const Rect& rect, int channel = -1);
 
     // Text helpers
@@ -241,6 +241,7 @@ private:
     const Viewport& activeView() const;
     int triggerChannelIndex() const;
     double triggerChannelOffset() const;
+    bool triggerSourceUsable(TriggerSource source) const;
 
     Viewport defaultView() const;
     void autoSet();

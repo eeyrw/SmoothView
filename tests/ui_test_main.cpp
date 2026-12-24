@@ -845,6 +845,25 @@ void testFeatureControlsAndFft() {
         CHECK(applied.channels[1].acCoupling);
         CHECK(r.state.channelNames.size() == 1 && r.state.channelNames[0] == "CH1");
     }
+
+    // Switching dual CH0-triggered acquisition to single CH1 must clear the
+    // now-disabled CH0 trigger source (otherwise hardware trigger times out).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.captureRequest.trigger.source = sv::TriggerSource::Ch0;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 738.0f, 29.0f); // ACQ CH1 chip
+        const ScenarioResult r = runScenario("30_single_ch1_trigger_sanitize", std::move(options));
+        CHECK(r.state.request.channelMask == 0x02u);
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Auto);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channelMask == 0x02u);
+        CHECK(applied.trigger.source == sv::TriggerSource::Auto);
+        CHECK(r.state.channelNames.size() == 1 && r.state.channelNames[0] == "CH1");
+    }
 }
 
 void testExternalCaptureSource() {
