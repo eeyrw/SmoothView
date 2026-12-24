@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -12,6 +11,7 @@
 #include <SDL3/SDL.h>
 
 #include "smoothview/render/RenderBackend.hpp"
+#include "smoothview/waveform/Analysis.hpp"
 #include "smoothview/waveform/CaptureSource.hpp"
 #include "smoothview/waveform/Waveform.hpp"
 
@@ -36,6 +36,7 @@ struct AppOptions {
     /// simulated demo generator has been removed from the application.
     std::shared_ptr<CaptureSource> captureSource;
     std::shared_ptr<Capture> initialCapture;
+    CaptureRequest captureRequest;
 };
 
 /// Read-only state snapshot used by automated interaction tests.
@@ -49,9 +50,19 @@ struct AppDebugState {
     double sampleRate = 0.0;
     std::vector<double> channelOffsets;
     std::vector<bool> channelEnabled;
+    std::vector<std::string> channelNames;
     Rect plot;
     bool shiftDown = false;
     bool ctrlDown = false;
+
+    CaptureRequest request;
+    std::string mathOp;
+    bool fftMode = false;
+    Viewport fftView;
+    bool spectrumValid = false;
+    double peakFrequency = 0.0;
+    double peakDbv = 0.0;
+    bool triggerDragActive = false;
 };
 
 class App {
@@ -70,16 +81,35 @@ public:
 
 private:
     enum class CursorKind { Default, Pointer, Grab, NSResize, EWResize, Crosshair };
-    enum class DragMode { None, Pan, MoveChannel, OverviewMove, OverviewLeft, OverviewRight };
+    enum class DragMode {
+        None,
+        Pan,
+        MoveChannel,
+        OverviewMove,
+        OverviewLeft,
+        OverviewRight,
+        TriggerLevel,
+        TriggerPosition
+    };
+    enum class PlotMode { Time, Fft };
     enum class Action {
         None,
         RunToggle,
         SingleShot,
         FitX,
         FitY,
+        AutoSet,
         ResetView,
+        ToggleFft,
         SelectChannel,
-        ToggleChannel
+        ToggleChannel,
+        ToggleCoupling,
+        SetMathOp,
+        SetTriggerSource,
+        SetTriggerSlope,
+        AdjustTriggerLevel,
+        AdjustHoldoff,
+        AdjustMargin
     };
 
     struct HitTarget {
@@ -100,11 +130,13 @@ private:
         Rect yAxis;
         Rect overview;
         Rect overviewHeader;
+        Rect mathRow;
+        Rect triggerPanel;
         Rect controlsCard;
         bool showControls = false;
         bool compactChannels = false;
         float channelCardH = 84.0f;
-        float channelGap = 8.0f;
+        float channelGap = 0.0f;
         float metricsCardH = 150.0f;
         Rect metricsCard;
     };
@@ -131,14 +163,20 @@ private:
     void drawTopBar(const Layout& layout, uint64_t nowNs);
     void drawSidebar(const Layout& layout);
     void drawChannelCard(const Layout& layout, int index, const Rect& card, uint64_t nowNs);
+    void drawMathRow(const Layout& layout);
+    void drawTriggerPanel(const Layout& layout);
     void drawMeasurements(const Layout& layout);
     void drawQuickControls(const Layout& layout);
     void drawCanvas(const Layout& layout, uint64_t nowNs);
     void drawPlot(const Layout& layout);
     void drawAxesAndGrid(const Layout& layout);
     void drawWaveforms(const Layout& layout);
+    void drawTriggerOverlay(const Layout& layout);
     void drawHoverOverlay(const Layout& layout);
+    void drawFftPlot(const Layout& layout);
+    void drawFftAxesAndGrid(const Layout& layout);
     void drawOverview(const Layout& layout);
+    void drawFftOverview(const Layout& layout);
     void drawStatusBar(const Layout& layout, uint64_t nowNs);
 
     // Small widgets
@@ -153,6 +191,8 @@ private:
     ButtonVisual buttonVisual(const Rect& rect, Action action, int channel = -1) const;
     void drawTextButton(const Rect& rect, std::string_view label, Action action, bool primary,
                         int channel = -1);
+    void drawChoiceChip(const Rect& rect, std::string_view label, bool active, Action action,
+                        int channel, Color accent);
     void addTarget(Action action, const Rect& rect, int channel = -1);
 
     // Text helpers
@@ -182,7 +222,18 @@ private:
     bool pollCaptureResult(uint64_t nowNs);
     bool isCaptureBusy() const;
     void copyDisplayState(const Capture& from, Capture& to) const;
+    void markConfigChanged(bool recapture);
+    void applyMathChannel();
+    void toggleFftMode();
+    void recomputeSpectrum();
+    void clampFftView();
+    Viewport& activeView();
+    const Viewport& activeView() const;
+    int triggerChannelIndex() const;
+    double triggerChannelOffset() const;
+
     Viewport defaultView() const;
+    void autoSet();
     void fitX();
     void fitY(bool visibleOnly);
     void resetView();
@@ -206,6 +257,18 @@ private:
     std::shared_ptr<CaptureSource> captureSource_;
     std::string sourceError_;
 
+    // Request / configuration state. Every setting change bumps configVersion_;
+    // worker results carry the version they were captured with so stale results
+    // automatically trigger one more capture with the latest settings.
+    CaptureRequest request_;
+    uint64_t configVersion_ = 0;
+    uint64_t appliedRequestVersion_ = 0;
+    CaptureRequest pendingRequest_;
+    uint64_t pendingRequestVersion_ = 0;
+    bool forceRecapture_ = false;
+    uint64_t pendingAutoFitVersion_ = 0;
+    bool pendingAutoFit_ = false;
+
     // Asynchronous hardware capture. The worker thread is the only thread that
     // calls captureSource_->acquire() once the UI loop has started; results are
     // handed back to the UI thread and applied only between drag gestures.
@@ -216,15 +279,31 @@ private:
     bool captureRequested_ = false;
     bool captureInFlight_ = false;
     bool captureResultReady_ = false;
-    bool singleShotPending_ = false;
     std::shared_ptr<Capture> captureResult_;
     std::string captureResultError_;
+    uint64_t captureResultVersion_ = 0;
 
     Viewport view_;
+    PlotMode plotMode_ = PlotMode::Time;
     int selected_ = 0;
     int hoveredChannel_ = -1;
     Measurements selectedMeasurements_;
     bool statsDirty_ = true;
+
+    // Math channel
+    MathOp mathOp_ = MathOp::Off;
+    double mathOffset_ = 0.0;
+    bool mathEnabled_ = true;
+
+    // Spectrum / FFT view
+    SpectrumResult spectrum_;
+    Viewport fftView_{-1.0, 1.0, -150.0, 10.0};
+    bool spectrumDirty_ = true;
+    bool fftAutoView_ = true;
+
+    // Trigger drag overlay hit boxes (rebuilt every frame)
+    Rect triggerLevelHit_;
+    Rect triggerPositionHit_;
 
     bool running_ = true;
     bool shiftDown_ = false;
@@ -241,6 +320,8 @@ private:
     int dragChannel_ = -1;
     Viewport dragStartView_{};
     double dragStartOffset_ = 0.0;
+    double dragStartTriggerLevel_ = 0.0;
+    int dragStartTriggerPosition_ = 50;
     bool dragMoved_ = false;
 
     Action activeAction_ = Action::None;

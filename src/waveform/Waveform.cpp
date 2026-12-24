@@ -119,9 +119,20 @@ std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewp
         const float rangePx = (maximum - minimum) / static_cast<float>(viewport.spanY()) * plot.h;
 
         if (rangePx > envelopeThresholdPx) {
-            points.push_back({x, maxY});
-            if (std::abs(minY - maxY) > 0.15f) {
-                points.push_back({x, minY});
+            // Emit the envelope point nearest to the previous sample first.
+            // A fixed top->bottom order makes rising edges zig-zag (jump to
+            // the top, fold back to the bottom, then jump again), which shows
+            // up as broken/ghosted rising edges on square waves.
+            float firstY = maxY;
+            float secondY = minY;
+            if (!points.empty() &&
+                std::abs(minY - points.back().y) < std::abs(maxY - points.back().y)) {
+                firstY = minY;
+                secondY = maxY;
+            }
+            points.push_back({x, firstY});
+            if (std::abs(secondY - firstY) > 0.15f) {
+                points.push_back({x, secondY});
             }
         } else {
             const double mean = sum / static_cast<double>(count);

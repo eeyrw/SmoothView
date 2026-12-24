@@ -203,6 +203,24 @@ uint64_t computeOffsetLow(uint16_t offset, uint16_t vposTrans = kDefaultVposTran
 uint64_t makeOffsetCommand(int channel, uint16_t offset, uint16_t vposTrans = kDefaultVposTrans,
                            uint16_t preoff = kDefaultPreoff, double combCompensate = 0.0);
 
+/// DSO channel enable/coupling command (two-channel mode): DC sets bit 8,
+/// AC leaves it clear.
+uint64_t makeCouplingCommand(int channel, bool acCoupling);
+
+/// Trigger value code for a voltage level relative to the configured zero code.
+uint8_t triggerCodeForVoltage(double levelVolts, uint16_t vdivMv,
+                              uint16_t zeroCode = kDefaultOffset, uint16_t vFactor = 1);
+
+/// Encodes source low nibble (0 auto, 1 ch0, 2 ch1, 3 ch0&ch1, 4 ch0|ch1)
+/// and optional auto-trigger channel high nibble.
+uint64_t makeTriggerSourceCommand(uint8_t sourceLowNibble, uint8_t channelHighNibble = 0);
+uint64_t makeTriggerValueCommand(uint8_t ch0Value, uint8_t ch1Value);
+uint64_t makeTriggerSlopeCommand(bool falling);
+uint64_t makeTriggerPositionCommand(uint32_t triggerHpos);
+uint64_t makeTriggerMarginCommand(uint8_t margin);
+uint64_t makeTriggerHoldoffCommand(uint64_t holdoff);
+uint32_t computeTriggerHpos(int positionPercent, int channels, uint64_t limitSamples);
+
 /// Byte offset of the metadata block inside a DSO bulk-IN buffer.
 size_t metadataByteOffset(uint64_t actualSamples, int enabledChannels);
 

@@ -18,7 +18,8 @@ public:
 
     std::string name() const override { return "Demo test source"; }
     std::shared_ptr<Capture> initialCapture() const;
-    std::shared_ptr<Capture> acquire(std::string* error) override;
+    std::shared_ptr<Capture> acquire(const CaptureRequest& /*request*/,
+                                     std::string* error) override;
 
     int acquireCount() const { return acquireCount_; }
 

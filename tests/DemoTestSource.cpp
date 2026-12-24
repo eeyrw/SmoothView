@@ -159,7 +159,8 @@ std::shared_ptr<Capture> DemoTestSource::initialCapture() const {
     return std::make_shared<Capture>(*frame(0));
 }
 
-std::shared_ptr<Capture> DemoTestSource::acquire(std::string* /*error*/) {
+std::shared_ptr<Capture> DemoTestSource::acquire(const CaptureRequest& /*request*/,
+                                                 std::string* /*error*/) {
     index_ = (index_ + 1) % frames_->size();
     ++acquireCount_;
     return std::make_shared<Capture>(*frame(index_));

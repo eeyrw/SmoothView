@@ -5,6 +5,7 @@
 
 #include "smoothview/core/Types.hpp"
 #include "smoothview/hardware/DscopeProtocol.hpp"
+#include "smoothview/waveform/Analysis.hpp"
 #include "smoothview/waveform/Waveform.hpp"
 
 namespace {
@@ -207,6 +208,120 @@ void testDscopeProtocol() {
     CHECK(!parseMetadata(buffer.data(), buffer.size(), actualSamples, 2).valid);
 }
 
+void testRisingEdgeTraceOrdering() {
+    // 10 pixel columns, 1000 samples each. Column 4 is a rising step from -1 V
+    // to +1 V. Its envelope points must be emitted bottom->top (nearest to the
+    // previous low column first), otherwise rising edges zig-zag / break.
+    sv::Channel channel;
+    channel.samples.resize(10000);
+    for (size_t i = 0; i < 10000; ++i) {
+        const size_t column = i / 1000;
+        if (column < 4) {
+            channel.samples[i] = -1.0f;
+        } else if (column == 4) {
+            channel.samples[i] = (i % 1000) < 500 ? -1.0f : 1.0f;
+        } else {
+            channel.samples[i] = 1.0f;
+        }
+    }
+    sv::Viewport view;
+    view.xMin = 0.0;
+    view.xMax = 0.01;
+    view.yMin = -1.2;
+    view.yMax = 1.2;
+    const sv::Rect plot{0.0f, 0.0f, 10.0f, 100.0f};
+    const auto trace = sv::buildTrace(channel, view, plot, 1'000'000.0, 96.0f);
+    bool foundEdgeColumn = false;
+    for (size_t i = 0; i + 1 < trace.size(); ++i) {
+        if (trace[i].x > 4.2f && trace[i].x < 4.8f && trace[i + 1].x > 4.2f &&
+            trace[i + 1].x < 4.8f) {
+            foundEdgeColumn = true;
+            // Screen Y grows downwards: bottom (low voltage) comes before top.
+            CHECK(trace[i].y > trace[i + 1].y);
+        }
+    }
+    CHECK(foundEdgeColumn);
+}
+
+void testMathAndSpectrum() {
+    using namespace sv;
+    std::vector<float> a = {1.0f, 2.0f, 3.0f, 4.0f};
+    std::vector<float> b = {0.5f, 0.0f, -2.0f, 2.0f};
+    std::vector<float> out;
+    CHECK(computeMathSamples(MathOp::Add, a, b, out));
+    CHECK(out.size() == 4 && std::abs(out[0] - 1.5f) < 1e-6f && std::abs(out[2] - 1.0f) < 1e-6f);
+    CHECK(computeMathSamples(MathOp::Subtract, a, b, out));
+    CHECK(std::abs(out[0] - 0.5f) < 1e-6f && std::abs(out[2] - 5.0f) < 1e-6f);
+    CHECK(computeMathSamples(MathOp::Multiply, a, b, out));
+    CHECK(std::abs(out[3] - 8.0f) < 1e-6f);
+    CHECK(computeMathSamples(MathOp::Divide, a, b, out));
+    CHECK(std::abs(out[0] - 2.0f) < 1e-6f);
+    CHECK(std::abs(out[1]) < 1e-6f); // near-zero denominator guarded
+    CHECK(std::abs(out[2] + 1.5f) < 1e-6f);
+    CHECK(!computeMathSamples(MathOp::Off, a, b, out));
+
+    // Bin-centered sine: 128 Hz at fs=4096, N=4096 -> 1 V peak = -3.0103 dBV.
+    Channel sine;
+    sine.name = "sine";
+    sine.samples.resize(4096);
+    const double fs = 4096.0;
+    for (size_t i = 0; i < sine.samples.size(); ++i) {
+        sine.samples[i] = static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 128.0 *
+                                                      static_cast<double>(i) / fs));
+    }
+    SpectrumResult spec = computeSpectrum(sine, fs, 0.0, 1.0);
+    CHECK(spec.valid);
+    CHECK(spec.fftSize == 4096u);
+    CHECK_NEAR(spec.resolutionHz, 1.0, 1e-9);
+    CHECK_NEAR(spec.peakFrequency, 128.0, 0.6);
+    CHECK_NEAR(spec.peakDbv, -3.0103, 0.15);
+    CHECK(spec.noiseFloorDbv < -100.0);
+
+    // Non-bin-centered 130 Hz: parabolic interpolation must land close.
+    for (size_t i = 0; i < sine.samples.size(); ++i) {
+        sine.samples[i] = static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 130.0 *
+                                                      static_cast<double>(i) / fs));
+    }
+    SpectrumResult offBin = computeSpectrum(sine, fs, 0.0, 1.0);
+    CHECK(offBin.valid);
+    CHECK_NEAR(offBin.peakFrequency, 130.0, 1.0);
+    CHECK_NEAR(offBin.peakDbv, -3.0103, 0.6);
+
+    // A visible slice shorter than 256 samples zero-pads to 256 points.
+    Channel tiny;
+    tiny.samples.assign(64, 1.0f);
+    SpectrumResult shortSpec = computeSpectrum(tiny, fs, 0.0, 63.0 / fs);
+    CHECK(shortSpec.valid);
+    CHECK(shortSpec.fftSize == 256u);
+}
+
+void testTriggerAndCouplingCommands() {
+    using namespace sv::dscope;
+    CHECK(makeCouplingCommand(0, false) == 0x0F00ULL);
+    CHECK(makeCouplingCommand(0, true) == 0x0E00ULL);
+    CHECK(makeCouplingCommand(1, false) == 0x0F80ULL);
+    CHECK(makeCouplingCommand(1, true) == 0x0E80ULL);
+
+    CHECK(triggerCodeForVoltage(0.0, 1000) == 128u);
+    CHECK(triggerCodeForVoltage(1.5, 1000) == 93u);
+    CHECK(triggerCodeForVoltage(-1.5, 1000) == 163u);
+    CHECK(triggerCodeForVoltage(100.0, 1000) == 0u);
+    CHECK(triggerCodeForVoltage(-100.0, 1000) == 255u);
+
+    CHECK(makeTriggerSourceCommand(1, 0) == (0x30ULL + (1ULL << 8)));
+    CHECK(makeTriggerSourceCommand(2, 1) == (0x30ULL + (0x12ULL << 8)));
+    CHECK(makeTriggerValueCommand(93, 93) == (0x38ULL + (93ULL << 8) + (93ULL << 16)));
+    CHECK(makeTriggerSlopeCommand(false) == 0x28ULL);
+    CHECK(makeTriggerSlopeCommand(true) == (0x28ULL + (1ULL << 8)));
+    CHECK(makeTriggerPositionCommand(4096) == (0x20ULL + (4096ULL << 8)));
+    CHECK(makeTriggerMarginCommand(8) == (0x40ULL + (8ULL << 8)));
+    CHECK(makeTriggerHoldoffCommand(0) == 0x58ULL);
+    CHECK(computeTriggerHpos(50, 2, 8192) == 4096u);
+    CHECK(computeTriggerHpos(25, 2, 8192) == 2048u);
+    CHECK(computeTriggerHpos(1, 2, 8192) == 81u);
+    CHECK(computeTriggerHpos(99, 2, 8192) == 8110u);
+}
+
 } // namespace
 
 int main() {
@@ -214,6 +329,9 @@ int main() {
     testViewportMapping();
     testMeasurements();
     testTraceDecimation();
+    testRisingEdgeTraceOrdering();
+    testMathAndSpectrum();
+    testTriggerAndCouplingCommands();
     testDscopeProtocol();
 
     if (g_failures == 0) {

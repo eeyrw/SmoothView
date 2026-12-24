@@ -35,7 +35,8 @@ public:
     bool open(std::string* error);
 
     std::string name() const override { return "DSCope U2P20"; }
-    std::shared_ptr<Capture> acquire(std::string* error) override;
+    std::shared_ptr<Capture> acquire(const CaptureRequest& request,
+                                     std::string* error) override;
 
 private:
     struct Impl;

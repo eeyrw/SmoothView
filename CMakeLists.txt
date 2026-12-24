@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 
@@ -54,6 +54,7 @@ endif()
 
 add_library(smoothview_core STATIC
     src/waveform/Waveform.cpp
+    src/waveform/Analysis.cpp
     src/hardware/DscopeProtocol.cpp
 )
 target_include_directories(smoothview_core

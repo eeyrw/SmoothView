@@ -1,6 +1,7 @@
 #include "smoothview/hardware/DscopeProtocol.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace sv::dscope {
 namespace {
@@ -51,6 +52,54 @@ uint64_t makeOffsetCommand(int channel, uint16_t offset, uint16_t vposTrans, uin
     const uint64_t dsoOffset =
         (static_cast<uint64_t>(offset) << 32) + computeOffsetLow(offset, vposTrans, preoff, combCompensate);
     return 0x10ULL + (static_cast<uint64_t>(channel) << 7) + (dsoOffset << 8);
+}
+
+uint64_t makeCouplingCommand(int channel, bool acCoupling) {
+    return 0x0E00ULL + (static_cast<uint64_t>(channel) << 7) + (acCoupling ? 0ULL : 0x100ULL);
+}
+
+uint8_t triggerCodeForVoltage(double levelVolts, uint16_t vdivMv, uint16_t zeroCode,
+                              uint16_t vFactor) {
+    const double scale = static_cast<double>(voltageScaleVoltsPerCount(vdivMv, vFactor));
+    if (!(scale > 0.0)) {
+        return zeroCode & 0xFFu;
+    }
+    const double raw = static_cast<double>(zeroCode) - levelVolts / scale;
+    const long code = std::lround(raw);
+    return static_cast<uint8_t>(std::clamp<long>(code, 0, 255));
+}
+
+uint64_t makeTriggerSourceCommand(uint8_t sourceLowNibble, uint8_t channelHighNibble) {
+    const uint8_t value = static_cast<uint8_t>(((channelHighNibble & 0x0Fu) << 4) |
+                                               (sourceLowNibble & 0x0Fu));
+    return 0x30ULL + (static_cast<uint64_t>(value) << 8);
+}
+
+uint64_t makeTriggerValueCommand(uint8_t ch0Value, uint8_t ch1Value) {
+    return 0x38ULL + (static_cast<uint64_t>(ch0Value) << 8) +
+           (static_cast<uint64_t>(ch1Value) << 16);
+}
+
+uint64_t makeTriggerSlopeCommand(bool falling) {
+    return 0x28ULL + (static_cast<uint64_t>(falling ? 1 : 0) << 8);
+}
+
+uint64_t makeTriggerPositionCommand(uint32_t triggerHpos) {
+    return 0x20ULL + (static_cast<uint64_t>(triggerHpos) << 8);
+}
+
+uint64_t makeTriggerMarginCommand(uint8_t margin) {
+    return 0x40ULL + (static_cast<uint64_t>(margin & 0x0Fu) << 8);
+}
+
+uint64_t makeTriggerHoldoffCommand(uint64_t holdoff) {
+    return 0x58ULL + (holdoff << 8);
+}
+
+uint32_t computeTriggerHpos(int positionPercent, int channels, uint64_t limitSamples) {
+    const int pct = std::clamp(positionPercent, 1, 99);
+    return static_cast<uint32_t>(static_cast<double>(pct) * channels *
+                                 static_cast<double>(limitSamples) / 200.0);
 }
 
 size_t metadataByteOffset(uint64_t actualSamples, int enabledChannels) {

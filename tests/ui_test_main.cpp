@@ -22,6 +22,8 @@
 #include "app/App.hpp"
 #include "render/sdl/SdlRenderBackend.hpp"
 
+#include <mutex>
+
 namespace {
 
 constexpr int kWidth = 1500;
@@ -107,37 +109,57 @@ public:
     std::string name() const override { return "Fake hardware"; }
 
     std::shared_ptr<sv::Capture> makeCapture() {
+        return makeCaptureWith(1'000'000, 8192);
+    }
+
+    std::shared_ptr<sv::Capture> makeCaptureWith(uint64_t rate, uint64_t count) {
         auto capture = std::make_shared<sv::Capture>();
         capture->id = nextId++;
         capture->sourceName = "Fake hardware";
-        capture->sampleRate = 1'000'000.0;
+        capture->sampleRate = static_cast<double>(rate);
         capture->channels.resize(2);
         for (int ch = 0; ch < 2; ++ch) {
             sv::Channel& channel = capture->channels[static_cast<size_t>(ch)];
             channel.name = "CH" + std::to_string(ch);
             channel.subtitle = "Fake input " + std::to_string(ch);
             channel.color = ch == 0 ? sv::Color::fromHex(0x4DD9FF) : sv::Color::fromHex(0xFFB454);
-            channel.samples.resize(8192);
+            channel.samples.resize(static_cast<size_t>(count));
             for (size_t i = 0; i < channel.samples.size(); ++i) {
-                const double phase = std::fmod(static_cast<double>(i) / 1'000'000.0 * 2000.0, 1.0);
+                const double phase = std::fmod(
+                    static_cast<double>(i) / static_cast<double>(rate) * 2000.0, 1.0);
                 channel.samples[i] = ch == 0 ? static_cast<float>(phase < 0.5 ? 2.0 : 0.0) : 0.1f;
             }
         }
         return capture;
     }
 
-    std::shared_ptr<sv::Capture> acquire(std::string* error) override {
+    std::shared_ptr<sv::Capture> acquire(const sv::CaptureRequest& request,
+                                         std::string* error) override {
         (void)error;
+        {
+            std::lock_guard<std::mutex> lock(requestMutex);
+            lastRequest = request;
+            ++requestCount;
+        }
         if (acquireDelayMs > 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(acquireDelayMs));
         }
         ++acquireCount;
-        return makeCapture();
+        return makeCaptureWith(request.sampleRateHz ? request.sampleRateHz : 1'000'000ULL,
+                               request.samplesPerChannel ? request.samplesPerChannel : 8192ULL);
+    }
+
+    sv::CaptureRequest lastRequestSnapshot() {
+        std::lock_guard<std::mutex> lock(requestMutex);
+        return lastRequest;
     }
 
     std::atomic<int> acquireCount{0};
     int acquireDelayMs = 0;
     uint64_t nextId = 3000;
+    std::mutex requestMutex;
+    sv::CaptureRequest lastRequest;
+    int requestCount = 0;
 };
 
 ScenarioResult runScenario(const std::string& name, sv::AppOptions options) {
@@ -538,6 +560,170 @@ void testFitAndHover() {
     }
 }
 
+void testFeatureControlsAndFft() {
+    const sv::Rect plot{328.0f, 118.0f, 1078.0f, 668.0f};
+
+    // MATH: add CH0 + CH1 -> a third channel "MATH" appears.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 2;
+        // 2 channel rows end at y=264; math row center y=284; A+B chip center x=106.
+        click(options.scheduledInputs, 1, 106.0f, 284.0f);
+        const ScenarioResult r = runScenario("18_math_add", std::move(options));
+        CHECK(r.state.mathOp == "A+B");
+        CHECK(r.state.channelNames.size() == 3);
+        CHECK(r.state.channelNames.size() == 3 && r.state.channelNames[2] == "MATH");
+        CHECK(r.state.selected == 0);
+        CHECK_NEAR(r.state.channelOffsets[2], 0.0, 1e-9);
+    }
+
+    // Coupling + trigger source + slope changed in one frame: AC on CH0,
+    // trigger source CH1, falling edge -> worker must recapture until the
+    // applied version matches the latest config version.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 6;
+        click(options.scheduledInputs, 1, 276.0f, 159.0f); // CH0 coupling chip -> AC
+        click(options.scheduledInputs, 2, 130.0f, 348.0f); // trigger source CH1
+        click(options.scheduledInputs, 3, 109.0f, 378.0f); // trigger slope FALL
+        const ScenarioResult r = runScenario("19_coupling_trigger_controls", std::move(options));
+        CHECK(r.state.channelEnabled.size() == 2); // no math enabled
+        CHECK(r.state.request.channels[0].acCoupling);
+        CHECK(!r.state.request.channels[1].acCoupling);
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Ch1);
+        CHECK(r.state.request.trigger.falling);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channels[0].acCoupling);
+        CHECK(applied.trigger.source == sv::TriggerSource::Ch1);
+        CHECK(applied.trigger.falling);
+        CHECK(fake->acquireCount.load() >= 3); // each setting changed while a capture was in flight
+        CHECK(r.state.captureId == 3000u + static_cast<uint64_t>(fake->acquireCount.load()));
+    }
+
+    // Direct trigger-level drag: dragging the dashed line down by 67 px lowers
+    // the level by 67 * 2.4 V / 668 px ~= 0.2407 V and recaptures on release.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 3;
+        const float x = plot.x + 500.0f;
+        const float y = static_cast<float>(
+            plot.y + (2.2 - 1.5) / (2.2 - (-0.2)) * plot.h); // 312.83
+        options.scheduledInputs = {
+            {1, mouseMotion(x, y)},
+            {1, mouseButton(true, x, y)},
+            {1, mouseMotion(x, y + 33.0f)},
+            {1, mouseMotion(x, y + 67.0f)},
+            {2, mouseButton(false, x, y + 67.0f)},
+        };
+        const ScenarioResult r = runScenario("20_trigger_level_drag", std::move(options));
+        const double expected = 1.5 - 67.0 * 2.4 / static_cast<double>(plot.h);
+        CHECK_NEAR(r.state.request.trigger.levelVolts, expected, 0.01);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK_NEAR(applied.trigger.levelVolts, expected, 0.01);
+        CHECK(fake->acquireCount.load() >= 1);
+        CHECK(!r.state.triggerDragActive);
+    }
+
+    // Direct horizontal trigger-position drag: 108 px right = +10 %.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 3;
+        const float x = plot.x + plot.w * 0.5f;
+        const float y = plot.y + 8.0f;
+        options.scheduledInputs = {
+            {1, mouseMotion(x, y)},
+            {1, mouseButton(true, x, y)},
+            {1, mouseMotion(x + 54.0f, y)},
+            {1, mouseMotion(x + 108.0f, y)},
+            {2, mouseButton(false, x + 108.0f, y)},
+        };
+        const ScenarioResult r = runScenario("21_trigger_position_drag", std::move(options));
+        CHECK(r.state.request.trigger.positionPercent == 60);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.trigger.positionPercent == 60);
+        CHECK(!r.state.triggerDragActive);
+    }
+
+    // FFT: click the FFT header button (1275, 94); spectrum of the 2 kHz test
+    // square must peak near 2 kHz; wheel zoom changes fftView frequency span.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 3;
+        click(options.scheduledInputs, 1, 1275.0f, 94.0f);
+        const float ax = plot.x + plot.w * 0.55f;
+        const float ay = plot.y + plot.h * 0.45f;
+        options.scheduledInputs.push_back({2, mouseMotion(ax, ay)});
+        options.scheduledInputs.push_back({2, mouseWheel(ax, ay, 1.0f)});
+        const ScenarioResult r = runScenario("22_fft_spectrum", std::move(options));
+        CHECK(r.state.fftMode);
+        CHECK(r.state.spectrumValid);
+        CHECK_NEAR(r.state.peakFrequency, 2000.0, 40.0);
+        CHECK(r.state.peakDbv > -1.6 && r.state.peakDbv < -0.4);
+        CHECK_NEAR(r.state.fftView.xMax - r.state.fftView.xMin, 40000.0 * 0.86, 50.0);
+        CHECK_NEAR(r.state.fftView.xMin, 0.55 * 40000.0 * (1.0 - 0.86), 50.0);
+    }
+
+    // Trigger level stepper: clicking + at (250, 378) raises the level by
+    // 0.1 V and requests a fresh hardware capture.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 3;
+        click(options.scheduledInputs, 1, 250.0f, 378.0f);
+        const ScenarioResult r = runScenario("23_trigger_level_step", std::move(options));
+        CHECK_NEAR(r.state.request.trigger.levelVolts, 1.6, 1e-9);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK_NEAR(applied.trigger.levelVolts, 1.6, 1e-9);
+        CHECK(fake->acquireCount.load() >= 1);
+    }
+
+    // AUTO: hardware timebase + vertical range. The 2 kHz / 2 Vpp fake signal
+    // should choose 8 cycles -> 100 MSa/s / ~400 kpts, 500 mV/div for CH0 and
+    // a centred offset code; CH1 (0.1 V flat) gets 50 mV/div.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 1211.0f, 94.0f); // AUTO header button
+        const ScenarioResult r = runScenario("24_auto_range", std::move(options));
+        CHECK(r.state.request.sampleRateHz == 100'000'000ULL);
+        CHECK(r.state.request.samplesPerChannel == 400'384ULL);
+        CHECK(r.state.request.channels[0].vdivMv == 500);
+        CHECK(r.state.request.channels[0].offsetCode == 175);
+        CHECK(r.state.request.channels[1].vdivMv == 50);
+        CHECK(r.state.request.channels[1].offsetCode == 175);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.sampleRateHz == 100'000'000ULL);
+        CHECK(applied.samplesPerChannel == 400'384ULL);
+        CHECK(applied.channels[0].vdivMv == 500);
+        CHECK(applied.channels[0].offsetCode == 175);
+        CHECK_NEAR(r.state.sampleRate, 100'000'000.0, 1.0);
+        CHECK(r.state.captureId == 3001);
+        CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
+        CHECK_NEAR(r.state.view.xMax, 400384.0 / 100'000'000.0, 1e-9);
+        CHECK_NEAR(r.state.view.spanY(), 2.4, 0.05);
+    }
+}
+
 void testExternalCaptureSource() {
     auto fake = std::make_shared<FakeExternalSource>();
     sv::AppOptions options;
@@ -597,6 +783,7 @@ int main() {
     testTransportAndChannelButtons();
     testFitAndHover();
     testExternalCaptureSource();
+    testFeatureControlsAndFft();
 
     SDL_Quit();
 

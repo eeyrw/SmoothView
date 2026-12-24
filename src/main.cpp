@@ -17,7 +17,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.4.0";
 
 struct CommandLine {
     int width = 1500;
@@ -30,8 +30,8 @@ struct CommandLine {
 
     std::string source = "dscope";
     std::string bitstreamPath;
-    uint64_t sampleRateHz = 1'000'000;
-    uint64_t samplesPerChannel = 8192;
+    uint64_t sampleRateHz = 25'000'000;
+    uint64_t samplesPerChannel = 262'144;
     int vdivMv = 1000;
     int offset = 128;
 };
@@ -47,8 +47,8 @@ void printUsage() {
         "  --paused                  Capture and show the first frame, then stay paused\n"
         "  --source dscope           Capture source (only real DSCope hardware is supported)\n"
         "  --bitstream PATH          Vendor DSCope FPGA bitstream (needed if FPGA is unconfigured)\n"
-        "  --rate HZ                 DSCope sample rate per channel (default 1000000)\n"
-        "  --samples N               DSCope samples per channel (default 8192, multiple of 1024)\n"
+        "  --rate HZ                 DSCope sample rate per channel (default 25000000)\n"
+        "  --samples N               DSCope samples per channel (default 262144, multiple of 1024)\n"
         "  --vdiv MV                 DSCope vertical scale in mV/div (default 1000)\n"
         "  --offset N                DSCope front-end offset code 0..255 (default 128)\n"
         "  --screenshot FILE.bmp     Render the UI, save a BMP screenshot and exit\n"
@@ -66,11 +66,13 @@ void printUsage() {
         "  Drag a trace              Select it and move that channel vertically\n"
         "  Drag overview window      Move the visible time window; drag its edges to resize\n"
         "  Double-click canvas       Reset the view\n"
+        "  AUTO button / A key       Auto range hardware timebase and V/div\n"
         "\n"
         "Keyboard:\n"
         "  Space  run / pause      S  single shot       1-4  select channel\n"
-        "  X  fit time             Y  fit voltage       R    reset view\n"
-        "  Esc  deselect channel   +/-  zoom time\n",
+        "  A  auto range           X  fit time          Y    fit voltage\n"
+        "  R  reset view           F  FFT mode          Esc  deselect channel\n"
+        "  +/-  zoom time\n",
         kVersion);
 }
 
@@ -191,9 +193,9 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
         return false;
     }
     if (options.samplesPerChannel < 1024 || options.samplesPerChannel % 1024 != 0 ||
-        options.samplesPerChannel > 4'000'000) {
+        options.samplesPerChannel > 1'000'000) {
         std::fprintf(stderr,
-                     "SmoothView: --samples must be a multiple of 1024 in [1024, 4000000]\n");
+                     "SmoothView: --samples must be a multiple of 1024 in [1024, 1000000]\n");
         return false;
     }
     if (!isSupportedVdiv(static_cast<uint64_t>(options.vdivMv))) {
@@ -221,6 +223,7 @@ int main(int argc, char** argv) {
     // with a clear error instead of showing synthetic waveforms.
     std::shared_ptr<sv::CaptureSource> captureSource;
     std::shared_ptr<sv::Capture> initialCapture;
+    sv::CaptureRequest initialRequest;
 #ifdef SMOOTHVIEW_HAVE_LIBUSB
     sv::DscopeConfig config;
     config.bitstreamPath = options.bitstreamPath;
@@ -234,7 +237,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "SmoothView: DSCope U2P20 unavailable: %s\n", sourceError.c_str());
         return 1;
     }
-    initialCapture = source->acquire(&sourceError);
+    initialRequest.vdivMv = config.vdivMv;
+    initialRequest.sampleRateHz = config.sampleRateHz;
+    initialRequest.samplesPerChannel = config.samplesPerChannel;
+    initialRequest.channels[0].vdivMv = config.vdivMv;
+    initialRequest.channels[1].vdivMv = config.vdivMv;
+    initialRequest.channels[0].offsetCode = config.offset;
+    initialRequest.channels[1].offsetCode = config.offset;
+    initialCapture = source->acquire(initialRequest, &sourceError);
     if (!initialCapture) {
         std::fprintf(stderr, "SmoothView: DSCope initial capture failed: %s\n",
                      sourceError.c_str());
@@ -302,6 +312,7 @@ int main(int argc, char** argv) {
     appOptions.startPaused = options.startPaused;
     appOptions.captureSource = captureSource;
     appOptions.initialCapture = initialCapture;
+    appOptions.captureRequest = initialRequest;
 
     int exitCode = 0;
     try {

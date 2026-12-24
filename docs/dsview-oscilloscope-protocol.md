@@ -189,7 +189,7 @@ struct ctl_wr_cmd {
   - 基础值：`0x0E00 + (index << 7)`；
   - 若 DC 耦合或处于 zero 校准：`+ 0x100`；
   - 若 GND 耦合：清除 bit 9（`&= ~0x200`）。
-- 单通道时使用 `0x1600` / `0x1A00` 选择不同前端路径。SmoothView 第一版只使用双通道。
+- 单通道时使用 `0x1600` / `0x1A00` 选择不同前端路径。SmoothView 使用双通道模式；`makeCouplingCommand(ch, ac)` 生成 `0x0E00 + (ch<<7) + (ac ? 0 : 0x100)`，实测 CH0 方波 DC 均值约 +1.45 V，切到 AC 后均值约 +0.05 V（±1.49 V 围绕 0 V）。
 
 同时还需要写模拟前端控制寄存器：
 
@@ -235,6 +235,8 @@ cmd        = 0x10 + (index << 7) + (dso_offset << 8)
 
 `offset` 的低 8 位会作为状态块中的 `hw_offset` 返回；`vpos_trans` 与 `preoff` 来自 `cmd_zero_info`（EEPROM）或 profile 默认值。正确使用 `offset=128` 时，raw 零点约等于 `hw_offset`；残余的 4–8 个 code 偏差由 EEPROM 的 `preoff/vpos_trans` 修正或由参考代码的 zero 校准消除。
 
+本机实测（v0.4.0）确认状态块 `hw_offset0/1` 与下发的 `offset` 代码一致（`offset=30/80/128/180/220/245` 时读回相同数值），且逐通道独立生效。`offset` 直接决定 0 V 对应的 raw code：`V = (offset - raw) * vdiv*10/235/1000`。因此自动垂直量程可用 `offset = clamp(round(128 + centerVoltage / (vdiv*10/235/1000)), 10, 245)` 将任意直流中点移到 ADC 中间；实测 CH0 0–2.94 V 方波设为 500 mV/div、`offset=197` 后完整无削顶并充分利用 ADC 范围。
+
 ### 4.4 采样率与触发默认参数
 
 - `DSL_setting` 的采样率分频（见第 5 节）与 `dso_cmd_gen(SR_CONF_SAMPLERATE)` 使用同一个 `divider`：
@@ -242,7 +244,10 @@ cmd        = 0x10 + (index << 7) + (dso_offset << 8)
 - U2P20 双通道、100 MHz 时 `divider = ceil(200/100/2) = 1`。
 - 触发关闭时（`trigger_en = 0`，`trigger_stages = 0`，所有 `trigger0/1` 为 `'X'`）：
   `trigger_source` 默认为 `DSO_TRIGGER_AUTO`（来自 `dscope.c` 初始化），`trigger_slope = DSO_TRIGGER_RISING (0)`，`trigger_margin = 8`，`trigger_holdoff = 0`，`trigger_hpos = 0`，`trig_value = 128`（8 位中点）。
-- 触发源编码：`trigger_source = (trigger_channel << 4) | source`；`source` 枚举见 `libsigrok.h`（如 `DSO_TRIGGER_AUTO`、`DSO_TRIGGER_CH0` 等）。需要实机确认自动触发时是否必须设置 `trigger_en` 之外的其他位。
+- 触发源编码：`trigger_source = (trigger_channel << 4) | source`；`source` 低 4 位枚举 `AUTO=0, CH0=1, CH1=2, CH0&CH1=3, CH0|CH1=4`，高 4 位为自动触发时的通道（当前实现固定为 0）。
+- 实机验证（U2P20，v0.4.0）：即使 `DSL_setting.mode` 保持 `0x0010`（不置 `trigger_en` 位），只需依次下发触发位置/斜率/源/比较值/余量/holdoff 命令即可工作；触发源 `AUTO/CH0`、上升/下降沿均正常。
+- 触发比较值按通道各自量程换算：`raw = round(offset_code - levelVolts / (vdivmV*10/235/1000))`，CH0/CH1 分别写入 `0x38 + (code0<<8) + (code1<<16)`（单源触发时只需对应通道正确）。
+- 触发位置：`hpos = pct * enabled_channels * limit_samples / 200`（源码公式与实测一致）。1 MSa/s × 8192 点下 10%–90% 各档上升沿位置误差 ≤1 个采样点；50 MSa/s × 400384 点、1.5 V 上升沿 50% 时触发沿正好落在第 200192 点（与 50% 窗口位置一致）。
 
 ## 5. 采集参数打包（`DSL_setting`）与 ARM 流程
 
@@ -454,36 +459,48 @@ vlen != 0
 - VGA 信息地址：`(zero_big_addr << 8) + vga_addr`，`vga_addr = zero_addr + 30`；
 - 若读回的首字节地址字段不匹配，认为 EEPROM 无效并回退到默认表。
 
-SmoothView v0.3.0 的 `DscopeSource::open()` 已实现上述 EEPROM 只读加载：按用户选择的 `vdivMv` 取对应档位的 `preoff`、`vpos_trans` 与 `vgain` 下发 VDIV/OFFSET 命令；读取失败或值无效时回退到默认表。**不写 EEPROM/NVM**。
+SmoothView v0.4.0 的 `DscopeSource::open()` 会按通道读取上述两个 EEPROM 块，并一次性缓存全部 8 个档位的 `preoff`、`vpos_trans` 与 `vgain`；每次采集按请求的逐通道 `vdivMv` 下发 VDIV/OFFSET 命令；读取失败或值无效的档位回退到默认表。**不写 EEPROM/NVM**。
 
 尚未移植：参考代码 `dso_zero()` 自动零点/细增益校准状态机、`dsl_probe_cali_fgain()`、`AUTO_VGAIN` 的 `vpos_trans` 修正以及单通道 comb 补偿。由于这些校准未做，绝对电压精度仍属实验性质。
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.3.0）
+## 9. SmoothView 硬件后端现状（v0.4.0）
 
 已实现并接入 UI 的部分：
 
 1. `src/hardware/DscopeSource.cpp`（仅在找到 libusb-1.0 时编译）实现 `CaptureSource`：
    - 打开 `2a0e:0027`、claim interface 0，读取固件版本（major=2）与 `HW_STATUS`；
    - `FPGA_DONE=0` 时从 `--bitstream` 加载 `DSCopeU2P20.bin`，校验 HDL `0x0E`；
-   - 只读 EEPROM 取 `preoff/vpos_trans/vgain`，双通道 DC 耦合，发送 DSO sync / EN / VDIV / OFFSET（默认 128）/ 采样率 / 关闭触发参数；
-   - ARM（`DSL_setting` 372 字节）、发送 START、读取 512 字节触发位置包与数据包，解析状态块，按 `(hw_offset - raw) * vdiv * 10 / (ref_max-ref_min) / 1000` 生成两个 `Channel`（CH0/CH1）；
-   - 每次 `acquire()` 完成一次 STOP→配置→ARM→START→读取；错误通过 `std::string* error` 返回。
-2. `App` 通过 `AppOptions::captureSource / initialCapture` 接收外部采集源：
-   - 启动时用主线程采集的第一帧初始化视图（窗口显示前完成）；进入主循环后创建后台采集线程，`Run/Pause` 约每 700 ms 请求一次 `acquire()`（单次实测约 320 ms，不阻塞 UI），`Single` 请求一次后停止；
-   - 采集结果由工作线程写回，UI 线程在帧边界取用；若结果到达时正在拖拽/按键，会等手势结束后再应用，避免拖拽目标突然跳变；
-   - 新采集帧保留用户拖动过的通道显示偏置与显隐状态；采集失败时保留最后一帧，顶部状态显示 `HW ERROR`，状态栏显示错误并停止自动采集。
+   - 只读 EEPROM 缓存两通道全部 8 个档位的 `preoff/vpos_trans/vgain`，失败回退默认表；
+   - **每次 `acquire(request)` 动态配置**：逐通道 DC/AC 耦合、V/div 与 offset code（10–245），采样率分频（10 kHz–100 MHz，支持 25/50/100 MHz），每通道记录长度（最多约 1 Mpts，双通道共享 2 Mpts），以及触发源/斜率/电平/位置/余量/holdoff；
+   - ARM（`DSL_setting` 372 字节）、发送 START、读取 512 字节触发位置包与数据包，解析状态块，按 `(hw_offset - raw) * vdiv * 10 / (ref_max-ref_min) / 1000` 生成两个 `Channel`（CH0/CH1），并在通道副标题中反映实际档位；
+   - 有效采样率按 `200 MHz / divider / 2` 计算；实测 25 MSa/s × 262144 点、50 MSa/s × 400384 点、100 MSa/s × 400000/1,000,000 点均能稳定采集，单次约 200–350 ms；错误通过 `std::string* error` 返回。
+2. `App` 通过 `AppOptions::captureSource / initialCapture / captureRequest` 接收外部采集源：
+   - 启动时用主线程采集的第一帧初始化视图（窗口显示前完成）；进入主循环后创建后台采集线程，`Run/Pause` 约每 700 ms 请求一次 `acquire()`，`Single` 请求一次后停止；
+   - 每个请求携带配置版本；若在途结果已过期，自动按最新请求再采一帧；暂停时通过 `forceRecapture_` 保证设置修改最终生效；
+   - 采集结果由工作线程写回，UI 线程在帧边界取用；若结果到达时正在拖拽/按键，会等手势结束后再应用；
+   - 新采集帧保留用户拖动过的通道显示偏置与显隐状态；采集失败时保留最后一帧，顶部状态显示 `HW ERROR`，状态栏显示错误并停止自动采集；
+   - 触发面板提供源/斜率/电平/HOLDOFF/NOISE；画布触发电平线与顶部位置标记可拖动；AC/DC 逐通道切换；MATH 运算与 FFT 视图独立维护状态；
+   - **AUTO 硬件量程**：按选中/首个有周期通道估频，选约 8 个周期的记录窗口与最高可用采样率（响应预算 512 Ki 点/通道）；逐通道选 V/div 并由硬件 offset 将信号中点居中，采集完成后自动适配 X/Y 视图。
 3. `main.cpp` CLI：
-   - 唯一采集源为真实硬件：`--source dscope`（默认）；`--bitstream PATH`、`--rate HZ`、`--samples N`、`--vdiv MV`、`--offset N`；
+   - 唯一采集源为真实硬件：`--source dscope`（默认）；`--bitstream PATH`、`--rate HZ`（默认 25 MHz）、`--samples N`（默认 262144，最大约 1 Mpts）、`--vdiv MV`、`--offset N`；
    - 在创建窗口前打开设备并完成首帧采集；失败时打印原因并直接退出，**不回退模拟信号**。
 4. `tools/dscope_probe.cpp` 保留为独立的协议验证工具（默认表 / 原始值诊断，不依赖 UI）。
+
+已实测验证的硬件行为（2026-12-24）：
+
+- 动态采样率/深度：25 MHz × 262144、50 MHz × 400384、100 MHz × 400000、100 MHz × 1,000,000 均成功；默认 25 MHz × 262144 单次约 200–320 ms。
+- 逐通道 V/div 与 offset：同一请求中 CH0=500 mV/div/offset 200、CH1=1000 mV/div/offset 128 能同时正确换算；offset 代码与 `hw_offset` 一一对应。
+- AC 耦合：CH0 1 kHz 方波（0–2.94 V，DC 均值约 +1.45 V）切换 AC 后均值约 +0.05 V，范围约 ±1.49 V。
+- 触发：CH0 上升/下降沿与 AUTO 源均能触发；1.5 V 上升沿在 50 MSa/s × 400384 点下恰好落在 50% 位置；触发源/斜率/电平/位置命令语义已确认。
+- FFT：默认 25 MSa/s × 262144 点（Hann、最高 262144 点）给出 1.00 kHz 基波和奇次谐波，分辨率 95.37 Hz。
 
 后续工作：
 
 - 实现 `dso_zero()` 等价校准流程，消除残余零点偏移与通道间增益差（当前主要依赖 EEPROM 前端表）。
-- 优化高采样率/大深度采集的 USB 传输与缓冲策略（后台线程已就位，单次 8 kpts 实测约 320 ms）。
-- 支持单通道、AC 耦合、触发、更高采样率/深度、分段采集与文件导入导出。
+- 实机覆盖 `C0&C1` / `C0|C1` 组合触发、CH1 触发以及单通道模式。
+- 分段采集、文件导入导出，以及更高采样率/更大深度下的 USB 缓冲优化。
 
 ## 10. 安全与边界
 

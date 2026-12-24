@@ -91,6 +91,49 @@ std::string formatFixedVoltage(double value, int decimals, bool showSign) {
     return number + " V";
 }
 
+int decimalsForStep(double step);
+
+std::string formatDbValue(double db, int decimals = 1, bool showSign = true) {
+    if (!std::isfinite(db)) {
+        return "\xE2\x80\x94";
+    }
+    const double threshold = 0.5 * std::pow(10.0, -decimals);
+    const double cleaned = std::fabs(db) < threshold ? 0.0 : db;
+    char buffer[64];
+    if (showSign && cleaned > 0.0) {
+        std::snprintf(buffer, sizeof(buffer), "+%.*f dBV", decimals, cleaned);
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%.*f dBV", decimals, cleaned);
+    }
+    return buffer;
+}
+
+std::string formatFrequencyTick(double value, double step, double maxAbs) {
+    double scale = 1.0;
+    const char* unit = "Hz";
+    const double magnitude = std::max(std::fabs(maxAbs), 1e-300);
+    if (magnitude >= 1e6) {
+        scale = 1e6;
+        unit = "MHz";
+    } else if (magnitude >= 1e3) {
+        scale = 1e3;
+        unit = "kHz";
+    }
+    const int decimals = std::clamp(decimalsForStep(step / scale), 0, 4);
+    const double scaled = std::fabs(value) < step * 1e-6 ? 0.0 : value / scale;
+    char buffer[80];
+    std::snprintf(buffer, sizeof(buffer), "%.*f %s", decimals, scaled, unit);
+    return buffer;
+}
+
+std::string formatDbTick(double value, double step) {
+    const int decimals = std::clamp(decimalsForStep(step), 0, 2);
+    const double cleaned = std::fabs(value) < step * 1e-6 ? 0.0 : value;
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%.*f dBV", decimals, cleaned);
+    return buffer;
+}
+
 int decimalsForStep(double step) {
     if (!(step > 0.0)) {
         return 0;
@@ -199,10 +242,11 @@ App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
     if (!captureSource_) {
         throw std::runtime_error("SmoothView requires a capture source");
     }
+    request_ = options_.captureRequest;
     capture_ = options_.initialCapture;
     if (!capture_) {
         std::string error;
-        capture_ = captureSource_->acquire(&error);
+        capture_ = captureSource_->acquire(request_, &error);
         if (!capture_) {
             throw std::runtime_error("Initial capture failed: " +
                                      (error.empty() ? std::string("unknown error") : error));
@@ -213,6 +257,8 @@ App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
     selected_ = capture_ && !capture_->channels.empty() ? 0 : -1;
     view_ = defaultView();
     statsDirty_ = true;
+    spectrumDirty_ = true;
+    fftAutoView_ = true;
 
     cursors_[static_cast<int>(CursorKind::Default)] =
         SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
@@ -254,14 +300,25 @@ AppDebugState App::debugState() const {
     if (capture_) {
         state.channelOffsets.reserve(capture_->channels.size());
         state.channelEnabled.reserve(capture_->channels.size());
+        state.channelNames.reserve(capture_->channels.size());
         for (const Channel& channel : capture_->channels) {
             state.channelOffsets.push_back(channel.offset);
             state.channelEnabled.push_back(channel.enabled);
+            state.channelNames.push_back(channel.name);
         }
     }
     state.plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
     state.shiftDown = shiftDown_;
     state.ctrlDown = ctrlDown_;
+    state.request = request_;
+    state.mathOp = mathOpLabel(mathOp_);
+    state.fftMode = plotMode_ == PlotMode::Fft;
+    state.fftView = fftView_;
+    state.spectrumValid = spectrum_.valid;
+    state.peakFrequency = spectrum_.peakFrequency;
+    state.peakDbv = spectrum_.peakDbv;
+    state.triggerDragActive =
+        dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition;
     return state;
 }
 
@@ -369,15 +426,19 @@ App::Layout App::computeLayout() const {
     layout.channelGap = 0.0f;
     layout.metricsCardH = layout.compactChannels ? 126.0f : 146.0f;
 
-    const float channelCount = static_cast<float>(capture_ ? capture_->channels.size() : 4);
+    const float channelCount = static_cast<float>(capture_ ? capture_->channels.size() : 2);
     const float afterChannels = layout.sidebar.y + 42.0f + channelCount * layout.channelCardH;
-    const float metricsTop = afterChannels + 38.0f;
+    layout.mathRow = {layout.sidebar.x + 18.0f, afterChannels, layout.sidebar.w - 36.0f,
+                      layout.compactChannels ? 34.0f : 40.0f};
+    layout.triggerPanel = {layout.sidebar.x + 16.0f, layout.mathRow.bottom() + 2.0f,
+                           layout.sidebar.w - 32.0f, layout.compactChannels ? 104.0f : 116.0f};
+    const float metricsTop = layout.triggerPanel.bottom() + 28.0f;
     layout.metricsCard = {layout.sidebar.x + 16.0f, metricsTop, layout.sidebar.w - 32.0f,
                           layout.metricsCardH};
 
     const float controlsTop = layout.metricsCard.bottom() + 18.0f;
     const float remaining = layout.sidebar.bottom() - controlsTop;
-    layout.showControls = remaining >= 200.0f;
+    layout.showControls = remaining >= 170.0f;
     layout.controlsCard = {layout.sidebar.x + 20.0f, controlsTop, layout.sidebar.w - 40.0f,
                            std::max(0.0f, remaining)};
     return layout;
@@ -398,13 +459,16 @@ void App::update(uint64_t nowNs) {
         } else {
             nextAcquireNs_ = nowNs + 220'000'000ULL;
         }
-    } else if (singleShotPending_ && dragMode_ == DragMode::None && !mouseDown_) {
+    } else if (forceRecapture_ && dragMode_ == DragMode::None && !mouseDown_) {
         if (!isCaptureBusy()) {
             requestHardwareCapture();
         }
     }
     if (statsDirty_) {
         recomputeMeasurements();
+    }
+    if (plotMode_ == PlotMode::Fft && spectrumDirty_) {
+        recomputeSpectrum();
     }
 }
 
@@ -422,6 +486,8 @@ void App::drawFrame(uint64_t nowNs) {
 
     backend_.beginFrame(layout.windowW, layout.windowH, std::max(0.25f, scale));
     hitTargets_.clear();
+    triggerLevelHit_ = Rect{};
+    triggerPositionHit_ = Rect{};
 
     if (dragMode_ == DragMode::None && !mouseDown_ && layout.plot.contains(mouse_)) {
         hoveredChannel_ = hitTestChannel(mouse_);
@@ -625,7 +691,7 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     const bool hasSourceError = !sourceError_.empty();
     const bool running = running_ && !hasSourceError;
     const bool hardwareBusy =
-        captureSource_ && !hasSourceError && (isCaptureBusy() || singleShotPending_);
+        captureSource_ && !hasSourceError && (isCaptureBusy() || forceRecapture_);
     const bool activeStatus = running || hardwareBusy;
     const Color statusColor = hasSourceError ? theme::danger
                                              : (activeStatus ? theme::positive : theme::warning);
@@ -663,12 +729,8 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     {
         const ButtonVisual visual = buttonVisual(singleRect, Action::SingleShot);
         const Color fill = visual.pressed ? theme::buttonPressed
-                                          : (visual.hovered ? theme::buttonHover : Color(0, 0, 0, 0));
-        if (fill.a > 0) {
-            backend_.fillRoundedRect(singleRect, 3.5f, fill);
-        }
-        backend_.strokeRoundedRect(singleRect, 3.5f,
-                                   visual.hovered ? theme::borderStrong : theme::buttonBorder, 1.0f);
+                                          : (visual.hovered ? theme::buttonHover : theme::button);
+        backend_.fillRoundedRect(singleRect, 3.5f, fill);
         const Color content = visual.hovered ? theme::text : theme::textSecondary;
         const TextStyle labelStyle = mono(10.8f, content, FontWeight::SemiBold, HAlign::Left,
                                           VAlign::Middle);
@@ -685,25 +747,19 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
         const ButtonVisual visual = buttonVisual(runRect, Action::RunToggle);
         const bool primary = !running;
         Color fill;
-        Color borderColor;
         Color contentColor;
         if (primary) {
             fill = visual.pressed ? theme::accentStrong
                                   : (visual.hovered
                                          ? mix(theme::accent, Color(255, 255, 255), 0.15f)
                                          : theme::accent);
-            borderColor = fill;
             contentColor = theme::accentInk;
         } else {
             fill = visual.pressed ? theme::buttonPressed
-                                  : (visual.hovered ? theme::buttonHover : Color(0, 0, 0, 0));
-            borderColor = visual.hovered ? theme::borderStrong : theme::buttonBorder;
+                                  : (visual.hovered ? theme::buttonHover : theme::button);
             contentColor = visual.hovered ? theme::text : theme::textSecondary;
         }
-        if (fill.a > 0) {
-            backend_.fillRoundedRect(runRect, 3.5f, fill);
-        }
-        backend_.strokeRoundedRect(runRect, 3.5f, borderColor, 1.0f);
+        backend_.fillRoundedRect(runRect, 3.5f, fill);
         const std::string_view label = running ? "Pause" : "Run";
         const TextStyle labelStyle = sans(11.8f, contentColor, FontWeight::SemiBold, HAlign::Left,
                                           VAlign::Middle);
@@ -757,9 +813,11 @@ void App::drawSidebar(const Layout& layout) {
         drawChannelCard(layout, static_cast<int>(i), row, SDL_GetTicksNS());
         y += layout.channelCardH;
     }
+    drawMathRow(layout);
+    drawTriggerPanel(layout);
 
     // Measurements header
-    const float headerY = layout.metricsCard.y - 17.0f;
+    const float headerY = layout.metricsCard.y - 14.0f;
     drawCaps("MEASUREMENTS", x, headerY, 9.4f, theme::textMuted, FontWeight::SemiBold,
              HAlign::Left, VAlign::Middle, 1.35f);
     if (selected_ >= 0 && static_cast<size_t>(selected_) < capture_->channels.size()) {
@@ -835,7 +893,13 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
              mono(10.6f, enabled ? theme::textSecondary : theme::textFaint, FontWeight::Medium,
                   HAlign::Left, VAlign::Middle));
 
-    if (!compact) {
+    if (index < 2 && channel.name != "MATH") {
+        // Hardware coupling selector: DC / AC. Dragging the channel row still
+        // changes display offset; the chip is a separate hit target.
+        const bool ac = request_.channels[index].acCoupling;
+        const Rect chip{row.right() - 16.0f - 34.0f, bottomCy - 10.0f, 34.0f, 20.0f};
+        drawChoiceChip(chip, ac ? "AC" : "DC", ac, Action::ToggleCoupling, index, channel.color);
+    } else if (!compact) {
         if (selected) {
             drawCaps("DRAG TRACE", row.right() - 16.0f, bottomCy, 7.8f,
                      enabled ? alpha(channel.color, 0.9f) : theme::textFaint,
@@ -850,18 +914,135 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
                       theme::borderSoft);
 }
 
+void App::drawMathRow(const Layout& layout) {
+    const Rect area = layout.mathRow;
+    if (!capture_) {
+        return;
+    }
+    const float cy = area.centerY();
+    drawCaps("MATH", area.x + 2.0f, cy, 8.8f, theme::textMuted, FontWeight::SemiBold,
+             HAlign::Left, VAlign::Middle, 1.25f);
+    const float startX = area.x + 34.0f;
+    const float chipH = 24.0f;
+    const float gap = 4.0f;
+    const MathOp ops[5] = {MathOp::Off, MathOp::Add, MathOp::Subtract, MathOp::Multiply,
+                           MathOp::Divide};
+    const char* labels[5] = {"OFF", "A+B", "A-B", "A*B", "A/B"};
+    const float widths[5] = {30.0f, 40.0f, 40.0f, 40.0f, 40.0f};
+    float chipX = startX;
+    for (int i = 0; i < 5; ++i) {
+        const Rect chip{chipX, cy - chipH * 0.5f, widths[i], chipH};
+        drawChoiceChip(chip, labels[i], mathOp_ == ops[i], Action::SetMathOp, static_cast<int>(i),
+                       Color::fromHex(0xB58CFF));
+        chipX += widths[i] + gap;
+    }
+    backend_.fillRect({area.x, area.bottom() - 1.0f, area.w, 1.0f}, theme::borderSoft);
+}
+
+void App::drawTriggerPanel(const Layout& layout) {
+    const Rect area = layout.triggerPanel;
+    const float x = area.x;
+    const float width = area.w;
+
+    backend_.fillRect({area.x, area.y, area.w, 1.0f}, theme::borderSoft);
+    const float headerY = area.y + 12.0f;
+    drawCaps("TRIGGER", x + 2.0f, headerY, 8.8f, theme::textMuted, FontWeight::SemiBold,
+             HAlign::Left, VAlign::Middle, 1.25f);
+    drawCaps("EDGE", x + width - 2.0f, headerY, 8.0f, theme::textFaint, FontWeight::SemiBold,
+             HAlign::Right, VAlign::Middle, 1.0f);
+
+    const float gap = 4.0f;
+    const float chipH = 24.0f;
+    // Source row
+    const char* sourceLabels[5] = {"AUTO", "CH0", "CH1", "C0&C1", "C0|C1"};
+    const float sourceWidths[5] = {44.0f, 40.0f, 40.0f, 44.0f, 44.0f};
+    float cx = x + 2.0f;
+    const float sourceY = area.y + 42.0f;
+    for (int i = 0; i < 5; ++i) {
+        const Rect chip{cx, sourceY - chipH * 0.5f, sourceWidths[i], chipH};
+        drawChoiceChip(chip, sourceLabels[i], static_cast<int>(request_.trigger.source) == i,
+                       Action::SetTriggerSource, i, theme::accent);
+        cx += sourceWidths[i] + gap;
+    }
+
+    // Slope row + interactive trigger-level stepper (dragging the trigger line
+    // on the canvas also adjusts the same level).
+    const float slopeY = area.y + 72.0f;
+    const Rect riseChip{x + 2.0f, slopeY - chipH * 0.5f, 58.0f, chipH};
+    const Rect fallChip{x + 2.0f + 58.0f + gap, slopeY - chipH * 0.5f, 58.0f, chipH};
+    const Color slopeAccent = triggerChannelIndex() == 1 && capture_ &&
+                                      capture_->channels.size() > 1
+                                  ? capture_->channels[1].color
+                                  : theme::accent;
+    drawChoiceChip(riseChip, "RISE", !request_.trigger.falling, Action::SetTriggerSlope, 0,
+                   slopeAccent);
+    drawChoiceChip(fallChip, "FALL", request_.trigger.falling, Action::SetTriggerSlope, 1,
+                   slopeAccent);
+
+    float levelX = x + 132.0f;
+    drawCaps("LVL", levelX, slopeY, 7.8f, theme::textMuted, FontWeight::SemiBold, HAlign::Left,
+             VAlign::Middle, 1.0f);
+    levelX += 20.0f;
+    drawChoiceChip({levelX, slopeY - 10.0f, 20.0f, 20.0f}, "-", false, Action::AdjustTriggerLevel,
+                   -1, theme::accent);
+    levelX += 22.0f;
+    drawText(formatFixedVoltage(request_.trigger.levelVolts, 2, true), levelX + 24.0f,
+             slopeY + 0.5f, mono(9.4f, theme::textSecondary, FontWeight::Medium, HAlign::Center,
+                                 VAlign::Middle));
+    levelX += 50.0f;
+    drawChoiceChip({levelX, slopeY - 10.0f, 20.0f, 20.0f}, "+", false, Action::AdjustTriggerLevel,
+                   1, theme::accent);
+
+    // Third row: trigger holdoff and noise margin steppers.
+    const float row3Y = area.bottom() - 15.0f;
+    const float stepH = 20.0f;
+    const float smallW = 20.0f;
+    float cx2 = x + 2.0f;
+    drawCaps("HOLD", cx2, row3Y, 7.8f, theme::textMuted, FontWeight::SemiBold, HAlign::Left,
+             VAlign::Middle, 1.0f);
+    cx2 += capsWidth("HOLD", 7.8f, FontWeight::SemiBold, 1.0f) + 5.0f;
+    drawChoiceChip({cx2, row3Y - stepH * 0.5f, smallW, stepH}, "-", false, Action::AdjustHoldoff,
+                   -1, theme::accent);
+    cx2 += smallW + 2.0f;
+    drawText(formatSi(static_cast<double>(request_.trigger.holdoffNs), "s", 1), cx2 + 24.0f,
+             row3Y + 0.5f, mono(9.2f, theme::textSecondary, FontWeight::Medium, HAlign::Center,
+                                VAlign::Middle));
+    cx2 += 48.0f + 2.0f;
+    drawChoiceChip({cx2, row3Y - stepH * 0.5f, smallW, stepH}, "+", false, Action::AdjustHoldoff,
+                   1, theme::accent);
+    cx2 += smallW + 10.0f;
+    drawCaps("NOISE", cx2, row3Y, 7.8f, theme::textMuted, FontWeight::SemiBold, HAlign::Left,
+             VAlign::Middle, 1.0f);
+    cx2 += capsWidth("NOISE", 7.8f, FontWeight::SemiBold, 1.0f) + 5.0f;
+    drawChoiceChip({cx2, row3Y - stepH * 0.5f, smallW, stepH}, "-", false, Action::AdjustMargin,
+                   -1, theme::accent);
+    cx2 += smallW + 2.0f;
+    drawText(std::to_string(request_.trigger.margin), cx2 + 12.0f, row3Y + 0.5f,
+             mono(9.6f, theme::textSecondary, FontWeight::Medium, HAlign::Center, VAlign::Middle));
+    cx2 += 24.0f + 2.0f;
+    drawChoiceChip({cx2, row3Y - stepH * 0.5f, smallW, stepH}, "+", false, Action::AdjustMargin,
+                   1, theme::accent);
+
+    backend_.fillRect({area.x, area.bottom(), area.w, 1.0f}, theme::borderSoft);
+}
+
 void App::drawMeasurements(const Layout& layout) {
     const Rect area = layout.metricsCard;
     backend_.fillRect({area.x, area.y, area.w, 1.0f}, theme::border);
     backend_.fillRect({area.x, area.bottom() - 1.0f, area.w, 1.0f}, theme::border);
 
-    if (selected_ < 0 || !capture_ || static_cast<size_t>(selected_) >= capture_->channels.size() ||
-        !selectedMeasurements_.valid) {
-        drawText("No channel selected", area.x + 2.0f, area.centerY() - 9.0f,
+    const bool fftMode = plotMode_ == PlotMode::Fft;
+    const bool haveChannel =
+        selected_ >= 0 && capture_ && static_cast<size_t>(selected_) < capture_->channels.size();
+    const bool valid = haveChannel && (fftMode ? spectrum_.valid : selectedMeasurements_.valid);
+    if (!valid) {
+        drawText(fftMode ? "No spectrum available" : "No channel selected", area.x + 2.0f,
+                 area.centerY() - 9.0f,
                  sans(11.5f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
                       VAlign::Middle));
-        drawText("Click a trace or channel row to inspect it", area.x + 2.0f,
-                 area.centerY() + 10.0f,
+        drawText(fftMode ? "Select a channel with visible samples"
+                         : "Click a trace or channel row to inspect it",
+                 area.x + 2.0f, area.centerY() + 10.0f,
                  sans(10.0f, theme::textFaint, FontWeight::Regular, HAlign::Left,
                       VAlign::Middle));
         return;
@@ -875,15 +1056,29 @@ void App::drawMeasurements(const Layout& layout) {
                       theme::borderSoft);
     backend_.fillRect({area.x, area.centerY() - 0.5f, area.w, 1.0f}, theme::borderSoft);
 
-    const std::string values[4] = {
-        formatSi(selectedMeasurements_.vpp, "V", 2),
-        formatSi(selectedMeasurements_.rms, "V", 2),
-        selectedMeasurements_.frequency > 0.0
-            ? formatSi(selectedMeasurements_.frequency, "Hz", 2)
-            : std::string("\xE2\x80\x94"),
-        formatSi(selectedMeasurements_.mean, "V", 3, true),
-    };
-    const char* labels[4] = {"VPP", "RMS", "FREQUENCY", "MEAN"};
+    std::string values[4];
+    const char* labels[4];
+    if (fftMode) {
+        values[0] = formatSi(spectrum_.peakFrequency, "Hz", 2);
+        values[1] = formatDbValue(spectrum_.peakDbv, 1, true);
+        values[2] = formatSi(spectrum_.resolutionHz, "Hz", 2);
+        values[3] = "Hann";
+        labels[0] = "PEAK FREQ";
+        labels[1] = "PEAK LEVEL";
+        labels[2] = "RESOLUTION";
+        labels[3] = "WINDOW";
+    } else {
+        values[0] = formatSi(selectedMeasurements_.vpp, "V", 2);
+        values[1] = formatSi(selectedMeasurements_.rms, "V", 2);
+        values[2] = selectedMeasurements_.frequency > 0.0
+                        ? formatSi(selectedMeasurements_.frequency, "Hz", 2)
+                        : std::string("\xE2\x80\x94");
+        values[3] = formatSi(selectedMeasurements_.mean, "V", 3, true);
+        labels[0] = "VPP";
+        labels[1] = "RMS";
+        labels[2] = "FREQUENCY";
+        labels[3] = "MEAN";
+    }
 
     for (int cell = 0; cell < 4; ++cell) {
         const int column = cell % 2;
@@ -922,18 +1117,20 @@ void App::drawQuickControls(const Layout& layout) {
         const char* description;
     };
     const Row rows[] = {
-        {"WHEEL", "Zoom time axis"},
-        {"SHIFT + WHEEL", "Zoom voltage axis"},
-        {"DRAG CANVAS", "Pan time & voltage"},
+        {"WHEEL", "Zoom time / frequency axis"},
+        {"SHIFT + WHEEL", "Zoom voltage / dB axis"},
+        {"DRAG CANVAS", "Pan the active view"},
         {"DRAG TRACE", "Move selected channel"},
         {"DOUBLE-CLICK", "Reset view"},
-        {"SPACE / S", "Run/pause / single shot"},
+        {"A / AUTO", "Auto range sample rate, depth, V/div"},
+        {"F", "Toggle FFT spectrum"},
+        {"SPACE / S", "Run / pause / single shot"},
         {"X / Y / R", "Fit X / fit Y / reset"},
         {"1-4 / ESC", "Select / deselect channel"},
     };
     const int rowCount = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
     const float top = area.y + 24.0f;
-    const float rowH = std::clamp((area.h - 26.0f) / static_cast<float>(rowCount), 19.0f, 30.0f);
+    const float rowH = std::clamp((area.h - 26.0f) / static_cast<float>(rowCount), 18.0f, 28.0f);
     const float firstCenter = top + rowH * 0.5f;
 
     for (int i = 0; i < rowCount; ++i) {
@@ -953,17 +1150,34 @@ void App::drawCanvas(const Layout& layout, uint64_t /*nowNs*/) {
     const Rect area = layout.canvasCard;
     const float cy = area.y + 20.0f;
     const float titleX = area.x;
+    const bool fftMode = plotMode_ == PlotMode::Fft;
     const TextStyle titleStyle = sans(15.5f, theme::text, FontWeight::SemiBold, HAlign::Left,
                                       VAlign::Middle);
-    drawText("Waveform", titleX, cy, titleStyle);
-    float cursorX = titleX + backend_.measureText("Waveform", titleStyle).x + 16.0f;
+    drawText(fftMode ? "Spectrum" : "Waveform", titleX, cy, titleStyle);
+    float cursorX = titleX +
+                    backend_.measureText(fftMode ? "Spectrum" : "Waveform", titleStyle).x + 16.0f;
     backend_.drawLine({cursorX - 8.0f, cy - 8.0f}, {cursorX - 8.0f, cy + 8.0f}, theme::border, 1.0f);
 
     if (capture_) {
-        const std::string xReadout = "X  " + formatSi(view_.spanX() / 10.0, "s", 3) + " / div";
-        const std::string yReadout = "Y  " + formatSi(view_.spanY() / 8.0, "V", 3) + " / div";
         const TextStyle readoutStyle = mono(10.0f, theme::textSecondary, FontWeight::Medium,
                                             HAlign::Left, VAlign::Middle);
+        std::string xReadout;
+        std::string yReadout;
+        if (fftMode) {
+            const std::string selectedName =
+                selected_ >= 0 && static_cast<size_t>(selected_) < capture_->channels.size()
+                    ? capture_->channels[static_cast<size_t>(selected_)].name
+                    : std::string("--");
+            xReadout = "FFT  " + selectedName + " \xC2\xB7 " +
+                       (spectrum_.valid ? std::to_string(spectrum_.usedSamples) + " pts" : "--");
+            yReadout = fftMode && spectrum_.valid
+                           ? "Peak " + formatSi(spectrum_.peakFrequency, "Hz", 2) + "  " +
+                                 formatDbValue(spectrum_.peakDbv, 1, true)
+                           : "Hann";
+        } else {
+            xReadout = "X  " + formatSi(view_.spanX() / 10.0, "s", 3) + " / div";
+            yReadout = "Y  " + formatSi(view_.spanY() / 8.0, "V", 3) + " / div";
+        }
         drawText(xReadout, cursorX, cy + 0.5f, readoutStyle);
         cursorX += backend_.measureText(xReadout, readoutStyle).x + 16.0f;
         drawText(yReadout, cursorX, cy + 0.5f, readoutStyle);
@@ -975,6 +1189,10 @@ void App::drawCanvas(const Layout& layout, uint64_t /*nowNs*/) {
     const Rect resetRect{area.right() - 58.0f, by, 58.0f, bh};
     const Rect fitYRect{resetRect.x - 4.0f - 52.0f, by, 52.0f, bh};
     const Rect fitXRect{fitYRect.x - 4.0f - 52.0f, by, 52.0f, bh};
+    const Rect fftRect{fitXRect.x - 8.0f - 54.0f, by, 54.0f, bh};
+    const Rect autoRect{fftRect.x - 8.0f - 58.0f, by, 58.0f, bh};
+    drawTextButton(autoRect, "AUTO", Action::AutoSet, true);
+    drawTextButton(fftRect, fftMode ? "TIME" : "FFT", Action::ToggleFft, fftMode);
     drawTextButton(fitXRect, "FIT X", Action::FitX, false);
     drawTextButton(fitYRect, "FIT Y", Action::FitY, false);
     drawTextButton(resetRect, "RESET", Action::ResetView, false);
@@ -1052,12 +1270,17 @@ void App::drawAxesAndGrid(const Layout& layout) {
 }
 
 void App::drawPlot(const Layout& layout) {
+    if (plotMode_ == PlotMode::Fft) {
+        drawFftPlot(layout);
+        return;
+    }
     const Rect& plot = layout.plot;
     backend_.fillVerticalGradient(plot, 3.0f, theme::plotTop, theme::plotBottom);
     drawAxesAndGrid(layout);
 
     backend_.pushClip(plot.inset(1.0f));
     drawWaveforms(layout);
+    drawTriggerOverlay(layout);
     drawHoverOverlay(layout);
     backend_.popClip();
 
@@ -1111,6 +1334,51 @@ void App::drawWaveforms(const Layout& layout) {
     // Pass 3: selected trace on top.
     if (selected_ >= 0 && selected_ < static_cast<int>(capture_->channels.size())) {
         drawOne(selected_, true, hoveredChannel_ == selected_);
+    }
+}
+
+void App::drawTriggerOverlay(const Layout& layout) {
+    triggerLevelHit_ = Rect{};
+    triggerPositionHit_ = Rect{};
+    if (!capture_ || capture_->channels.empty() || plotMode_ != PlotMode::Time) {
+        return;
+    }
+    const Rect& plot = layout.plot;
+    const int trigIndex = std::clamp(triggerChannelIndex(), 0,
+                                     static_cast<int>(capture_->channels.size()) - 1);
+    const Color color = capture_->channels[static_cast<size_t>(trigIndex)].color;
+    const bool autoMode = request_.trigger.source == TriggerSource::Auto;
+
+    const double duration = capture_->duration();
+    const double triggerTime = duration * static_cast<double>(request_.trigger.positionPercent) / 100.0;
+    const float markerX = static_cast<float>(view_.xForTime(triggerTime, plot));
+    if (markerX >= plot.x - 1.0f && markerX <= plot.right() + 1.0f) {
+        const float x = std::clamp(markerX, plot.x + 1.0f, plot.right() - 1.0f);
+        backend_.drawDashedLine({x, plot.y + 2.0f}, {x, plot.bottom() - 2.0f},
+                                color.withAlpha(autoMode ? 0.14f : 0.24f), 1.0f, 3.0f, 5.0f);
+        backend_.fillTriangle({x - 5.0f, plot.y + 1.0f}, {x + 5.0f, plot.y + 1.0f},
+                              {x, plot.y + 9.0f}, color.withAlpha(autoMode ? 0.65f : 0.95f));
+        triggerPositionHit_ = Rect{x - 7.0f, plot.y, 14.0f, 18.0f};
+    }
+
+    const double displayedLevel = request_.trigger.levelVolts + triggerChannelOffset();
+    const float lineY = static_cast<float>(view_.yForVoltage(displayedLevel, plot));
+    if (lineY >= plot.y + 2.0f && lineY <= plot.bottom() - 2.0f) {
+        backend_.drawDashedLine({plot.x + 1.0f, lineY}, {plot.right() - 1.0f, lineY},
+                                color.withAlpha(autoMode ? 0.45f : 0.75f), 1.2f, 6.0f, 4.0f);
+        const std::string text = "T " + formatFixedVoltage(request_.trigger.levelVolts, 2, true);
+        const TextStyle style = mono(9.4f, color.withAlpha(0.95f), FontWeight::SemiBold,
+                                     HAlign::Left, VAlign::Middle);
+        const float textW = backend_.measureText(text, style).x;
+        const float tx = plot.x + 9.0f;
+        float ty = lineY - 10.0f;
+        if (ty < plot.y + 14.0f) {
+            ty = lineY + 12.0f;
+        }
+        backend_.fillRect({tx - 3.0f, ty - 7.0f, textW + 8.0f, 14.0f},
+                          Color::fromHex(0x0A111D, 220));
+        drawText(text, tx + 1.0f, ty, style);
+        triggerLevelHit_ = Rect{plot.x + 1.0f, lineY - 6.0f, plot.w - 2.0f, 12.0f};
     }
 }
 
@@ -1267,11 +1535,254 @@ void App::drawHoverOverlay(const Layout& layout) {
     }
 }
 
+void App::drawFftAxesAndGrid(const Layout& layout) {
+    const Rect& plot = layout.plot;
+    const Viewport& vp = fftView_;
+    const AxisTicks xt = makeTicks(vp.xMin, vp.xMax, 8);
+    const AxisTicks yt = makeTicks(vp.yMin, vp.yMax, 8);
+
+    for (double f : xt.minor) {
+        const float x = std::round(static_cast<float>(vp.xForTime(f, plot))) + 0.5f;
+        if (x > plot.x + 1.0f && x < plot.right() - 1.0f) {
+            backend_.drawLine({x, plot.y + 1.5f}, {x, plot.bottom() - 1.5f}, theme::gridMinor, 1.0f);
+        }
+    }
+    for (double db : yt.minor) {
+        const float y = std::round(static_cast<float>(vp.yForVoltage(db, plot))) + 0.5f;
+        if (y > plot.y + 1.0f && y < plot.bottom() - 1.0f) {
+            backend_.drawLine({plot.x + 1.5f, y}, {plot.right() - 1.5f, y}, theme::gridMinor, 1.0f);
+        }
+    }
+    for (double f : xt.major) {
+        const float x = std::round(static_cast<float>(vp.xForTime(f, plot))) + 0.5f;
+        if (x < plot.x + 1.0f || x > plot.right() - 1.0f) {
+            continue;
+        }
+        backend_.drawLine({x, plot.y + 1.5f}, {x, plot.bottom() - 1.5f}, theme::gridMajor, 1.0f);
+    }
+    for (double db : yt.major) {
+        const float y = std::round(static_cast<float>(vp.yForVoltage(db, plot))) + 0.5f;
+        if (y < plot.y + 1.0f || y > plot.bottom() - 1.0f) {
+            continue;
+        }
+        const bool isZero = std::fabs(db) < yt.majorStep * 1e-6;
+        backend_.drawLine({plot.x + 1.5f, y}, {plot.right() - 1.5f, y},
+                          isZero ? theme::gridZero : theme::gridMajor, 1.0f);
+    }
+
+    const float freqMaxAbs = static_cast<float>(std::max(std::fabs(vp.xMin), std::fabs(vp.xMax)));
+    for (double f : xt.major) {
+        const float x = static_cast<float>(vp.xForTime(f, plot));
+        if (x < plot.x - 1.0f || x > plot.right() + 1.0f) {
+            continue;
+        }
+        backend_.drawLine({x, plot.bottom()}, {x, plot.bottom() + 4.0f}, theme::borderStrong, 1.0f);
+        const std::string label = formatFrequencyTick(f, xt.majorStep, freqMaxAbs);
+        drawText(label, x, plot.bottom() + 11.5f,
+                 mono(10.0f, theme::textMuted, FontWeight::Medium, HAlign::Center, VAlign::Middle));
+    }
+    for (double db : yt.major) {
+        const float y = static_cast<float>(vp.yForVoltage(db, plot));
+        if (y < plot.y - 1.0f || y > plot.bottom() + 1.0f) {
+            continue;
+        }
+        backend_.drawLine({plot.right(), y}, {plot.right() + 4.0f, y}, theme::borderStrong, 1.0f);
+        const bool isZero = std::fabs(db) < yt.majorStep * 1e-6;
+        drawText(formatDbTick(db, yt.majorStep), plot.right() + 11.0f, y,
+                 mono(10.0f, isZero ? theme::textSecondary : theme::textMuted, FontWeight::Medium,
+                      HAlign::Left, VAlign::Middle));
+    }
+}
+
+void App::drawFftPlot(const Layout& layout) {
+    const Rect& plot = layout.plot;
+    backend_.fillVerticalGradient(plot, 3.0f, theme::plotTop, theme::plotBottom);
+    drawFftAxesAndGrid(layout);
+    backend_.pushClip(plot.inset(1.0f));
+
+    if (spectrum_.valid && capture_ && selected_ >= 0 &&
+        static_cast<size_t>(selected_) < capture_->channels.size()) {
+        const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
+        const Color color = channel.enabled ? channel.color : theme::textFaint;
+        const Viewport& vp = fftView_;
+        const auto& freqs = spectrum_.freqHz;
+        const auto& dbv = spectrum_.dbv;
+        auto mapY = [&](double db) {
+            const double y = vp.yForVoltage(db, plot);
+            return static_cast<float>(std::clamp(y, static_cast<double>(plot.y) - 96.0,
+                                                 static_cast<double>(plot.bottom()) + 96.0));
+        };
+
+        auto lo = std::lower_bound(freqs.begin(), freqs.end(), static_cast<float>(vp.xMin));
+        auto hi = std::upper_bound(freqs.begin(), freqs.end(), static_cast<float>(vp.xMax));
+        size_t first = static_cast<size_t>(lo - freqs.begin());
+        size_t last = static_cast<size_t>(hi - freqs.begin());
+        if (last > first) {
+            std::vector<Vec2> points;
+            const size_t count = last - first;
+            if (count <= static_cast<size_t>(plot.w * 2.0f)) {
+                points.reserve(count);
+                for (size_t i = first; i < last; ++i) {
+                    points.push_back({static_cast<float>(vp.xForTime(freqs[i], plot)),
+                                      mapY(dbv[i])});
+                }
+            } else {
+                const int columns = std::max(1, static_cast<int>(std::ceil(plot.w)));
+                points.reserve(static_cast<size_t>(columns));
+                const double resolution = std::max(spectrum_.resolutionHz, 1e-9);
+                for (int col = 0; col < columns; ++col) {
+                    const double f0 = vp.xMin + vp.spanX() * col / columns;
+                    const double f1 = vp.xMin + vp.spanX() * (col + 1) / columns;
+                    const size_t k0 = std::clamp(static_cast<size_t>(std::floor(f0 / resolution)),
+                                                 first, last);
+                    const size_t k1 = std::clamp(
+                        static_cast<size_t>(std::ceil(f1 / resolution)) + 1, first, last);
+                    if (k0 >= k1) {
+                        continue;
+                    }
+                    float peak = dbv[k0];
+                    for (size_t k = k0 + 1; k < k1; ++k) {
+                        peak = std::max(peak, dbv[k]);
+                    }
+                    points.push_back(
+                        {static_cast<float>(plot.x + (col + 0.5) / columns * plot.w),
+                         mapY(peak)});
+                }
+            }
+            if (points.size() >= 2) {
+                backend_.drawPolyline(points, color.withAlpha(0.10f), 6.5f);
+                backend_.drawPolyline(points, color.withAlpha(0.22f), 3.2f);
+                backend_.drawPolyline(points, color, 1.9f);
+            }
+        }
+
+        // Peak marker and label when the peak is inside the current frequency window.
+        if (spectrum_.peakFrequency >= vp.xMin && spectrum_.peakFrequency <= vp.xMax) {
+            const float px = static_cast<float>(vp.xForTime(spectrum_.peakFrequency, plot));
+            const float py = static_cast<float>(vp.yForVoltage(spectrum_.peakDbv, plot));
+            if (py >= plot.y && py <= plot.bottom()) {
+                backend_.fillCircle({px, py}, 4.6f, Color::fromHex(0x0A111D, 255));
+                backend_.strokeCircle({px, py}, 3.6f, color, 1.7f);
+                backend_.fillCircle({px, py}, 1.6f, color);
+                const std::string label =
+                    formatSi(spectrum_.peakFrequency, "Hz", 2) + "  " +
+                    formatDbValue(spectrum_.peakDbv, 1, true);
+                const TextStyle style = mono(9.8f, theme::text, FontWeight::Medium, HAlign::Left,
+                                             VAlign::Middle);
+                const float textW = backend_.measureText(label, style).x;
+                float bx = px + 12.0f;
+                if (bx + textW + 14.0f > plot.right() - 6.0f) {
+                    bx = px - 12.0f - textW - 14.0f;
+                }
+                bx = std::clamp(bx, plot.x + 6.0f,
+                                std::max(plot.x + 6.0f, plot.right() - textW - 20.0f));
+                float by = py - 26.0f;
+                if (by < plot.y + 8.0f) {
+                    by = py + 12.0f;
+                }
+                const Rect labelBox{bx, by, textW + 14.0f, 20.0f};
+                backend_.fillRoundedRect(labelBox, 3.5f, Color::fromHex(0x0B1421, 245));
+                backend_.strokeRoundedRect(labelBox, 3.5f, color.withAlpha(0.5f), 1.0f);
+                drawText(label, bx + 7.0f, by + 10.5f, style);
+            }
+        }
+    } else {
+        drawText("No spectrum data — select a channel with visible samples", plot.centerX(),
+                 plot.centerY(),
+                 sans(11.5f, theme::textMuted, FontWeight::Regular, HAlign::Center,
+                      VAlign::Middle));
+    }
+    backend_.popClip();
+    backend_.strokeRoundedRect(plot, 3.0f, theme::plotBorder, 1.0f);
+}
+
 // ---------------------------------------------------------------------------
 // Overview minimap
 // ---------------------------------------------------------------------------
 
+void App::drawFftOverview(const Layout& layout) {
+    const Rect& box = layout.overview;
+    const float hy = layout.overviewHeader.centerY();
+    drawCaps("SPECTRUM", box.x + 2.0f, hy, 9.0f, theme::textMuted, FontWeight::SemiBold,
+             HAlign::Left, VAlign::Middle, 1.3f);
+    const float labelW = capsWidth("SPECTRUM", 9.0f, FontWeight::SemiBold, 1.3f);
+    drawText("Wheel: zoom frequency  \xC2\xB7  Shift+wheel: level  \xC2\xB7  Drag: pan",
+             box.x + 2.0f + labelW + 14.0f, hy,
+             sans(10.2f, theme::textFaint, FontWeight::Regular, HAlign::Left, VAlign::Middle));
+    if (spectrum_.valid) {
+        drawText("Hann  \xC2\xB7  " + std::to_string(spectrum_.usedSamples) + " pts  \xC2\xB7  bin " +
+                     formatSi(spectrum_.resolutionHz, "Hz", 2),
+                 box.right() - 2.0f, hy,
+                 mono(9.6f, theme::textMuted, FontWeight::Medium, HAlign::Right, VAlign::Middle));
+    }
+
+    backend_.fillVerticalGradient(box, 2.5f, theme::overviewTop, theme::overviewBottom);
+    backend_.strokeRoundedRect(box, 2.5f, theme::border, 1.0f);
+    if (!spectrum_.valid || spectrum_.freqHz.size() < 2) {
+        return;
+    }
+
+    const Rect inner = box.inset(2.0f);
+    const double nyquist = static_cast<double>(spectrum_.freqHz.back());
+    double minDb = -160.0;
+    for (float v : spectrum_.dbv) {
+        minDb = std::min(minDb, static_cast<double>(v));
+    }
+    const double maxDb = std::max(10.0, spectrum_.peakDbv + 8.0);
+    const Viewport full{0.0, nyquist, minDb, maxDb};
+    const Viewport& current = fftView_;
+
+    backend_.pushClip(inner);
+    std::vector<Vec2> points;
+    const size_t n = spectrum_.freqHz.size();
+    const size_t maxPoints = static_cast<size_t>(std::max(1.0f, box.w * 2.0f));
+    if (n <= maxPoints) {
+        points.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            points.push_back({static_cast<float>(full.xForTime(spectrum_.freqHz[i], inner)),
+                              static_cast<float>(full.yForVoltage(spectrum_.dbv[i], inner))});
+        }
+    } else {
+        const int columns = std::max(1, static_cast<int>(box.w));
+        points.reserve(static_cast<size_t>(columns));
+        for (int col = 0; col < columns; ++col) {
+            const size_t k0 = static_cast<size_t>(static_cast<double>(col) / columns * (n - 1));
+            const size_t k1 = static_cast<size_t>(static_cast<double>(col + 1) / columns * (n - 1)) + 1;
+            float peak = spectrum_.dbv[k0];
+            for (size_t k = k0 + 1; k < std::min(k1, n); ++k) {
+                peak = std::max(peak, spectrum_.dbv[k]);
+            }
+            points.push_back({static_cast<float>(inner.x + (col + 0.5f) / columns * inner.w),
+                              static_cast<float>(full.yForVoltage(peak, inner))});
+        }
+    }
+    if (capture_ && selected_ >= 0 &&
+        static_cast<size_t>(selected_) < capture_->channels.size()) {
+        const Color color = capture_->channels[static_cast<size_t>(selected_)].color;
+        backend_.drawPolyline(points, color.withAlpha(0.82f), 1.25f);
+        const float x0 = inner.x + static_cast<float>(std::clamp(current.xMin / nyquist, 0.0, 1.0)) * inner.w;
+        const float x1 = inner.x + static_cast<float>(std::clamp(current.xMax / nyquist, 0.0, 1.0)) * inner.w;
+        const Color dimColor(4, 8, 14, 140);
+        if (x0 > inner.x) {
+            backend_.fillRect({inner.x, inner.y, x0 - inner.x, inner.h}, dimColor);
+        }
+        if (x1 < inner.right()) {
+            backend_.fillRect({x1, inner.y, inner.right() - x1, inner.h}, dimColor);
+        }
+        const Rect viewportRect{std::clamp(x0, inner.x, inner.right() - 2.0f), inner.y + 1.0f,
+                                std::max(2.0f, std::min(x1, inner.right()) - std::clamp(x0, inner.x, inner.right() - 2.0f)),
+                                inner.h - 2.0f};
+        backend_.fillRect(viewportRect, theme::accent.withAlpha(0.055f));
+        backend_.strokeRect(viewportRect, theme::accent.withAlpha(0.75f), 1.2f);
+    }
+    backend_.popClip();
+}
+
 void App::drawOverview(const Layout& layout) {
+    if (plotMode_ == PlotMode::Fft) {
+        drawFftOverview(layout);
+        return;
+    }
     if (!capture_) {
         return;
     }
@@ -1352,32 +1863,80 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
     backend_.fillRect({0.0f, layout.statusBar.y, layout.statusBar.w, 1.0f}, theme::borderSoft);
     const float cy = layout.statusBar.centerY();
 
-    bool hasPointer = hasLayout_ && capture_ &&
-                      (layout.plot.contains(mouse_) ||
-                       (layout.overview.contains(mouse_) &&
-                        dragMode_ == DragMode::None));
-    if (hasPointer && layout.plot.contains(mouse_)) {
-        const double t = std::clamp(view_.timeAtX(mouse_.x, layout.plot), view_.xMin, view_.xMax);
-        const double v = std::clamp(view_.voltageAtY(mouse_.y, layout.plot), view_.yMin,
-                                    view_.yMax);
-        drawText("t " + formatSi(t, "s", 3, true), 18.0f, cy, mono(10.0f, theme::textSecondary,
-                                                                 FontWeight::Medium, HAlign::Left,
-                                                                 VAlign::Middle));
-        drawText("V " + formatSi(v, "V", 3, true), 152.0f, cy,
-                 mono(10.0f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
-                      VAlign::Middle));
-        if (hoveredChannel_ >= 0 &&
-            static_cast<size_t>(hoveredChannel_) < capture_->channels.size()) {
-            const Channel& channel = capture_->channels[static_cast<size_t>(hoveredChannel_)];
-            backend_.fillCircle({280.0f, cy}, 3.2f, channel.color);
-            drawText(channel.name + "  \xC2\xB7  Drag trace to move it", 290.0f, cy,
+    const bool hasPointer = hasLayout_ && capture_ &&
+                            (layout.plot.contains(mouse_) ||
+                             (layout.overview.contains(mouse_) &&
+                              dragMode_ == DragMode::None));
+    if (plotMode_ == PlotMode::Fft) {
+        if (layout.plot.contains(mouse_)) {
+            const double f = std::clamp(fftView_.timeAtX(mouse_.x, layout.plot), fftView_.xMin,
+                                        fftView_.xMax);
+            const double db = std::clamp(fftView_.voltageAtY(mouse_.y, layout.plot),
+                                         fftView_.yMin, fftView_.yMax);
+            drawText("f " + formatSi(f, "Hz", 3), 18.0f, cy,
+                     mono(10.0f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
+                          VAlign::Middle));
+            drawText(formatDbValue(db, 1, true), 158.0f, cy,
+                     mono(10.0f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
+                          VAlign::Middle));
+            drawText("Wheel: zoom frequency  \xC2\xB7  Shift+wheel: level  \xC2\xB7  Drag: pan  "
+                     "\xC2\xB7  F: back to time",
+                     286.0f, cy, sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
+                                      VAlign::Middle));
+        } else if (!sourceError_.empty()) {
+            backend_.fillCircle({21.0f, cy}, 3.0f, theme::danger);
+            backend_.pushClip({32.0f, layout.statusBar.y, layout.statusBar.w - 32.0f - 340.0f,
+                               layout.statusBar.h});
+            drawText("Source error: " + sourceError_, 32.0f, cy,
+                     sans(10.4f, theme::danger, FontWeight::Medium, HAlign::Left, VAlign::Middle));
+            backend_.popClip();
+        } else if (running_ || isCaptureBusy() || forceRecapture_) {
+            drawText("DSCope acquiring  \xC2\xB7  FFT of live capture", 18.0f, cy,
                      sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
                           VAlign::Middle));
         } else {
-            drawText("Scroll to zoom  \xC2\xB7  Shift+scroll for voltage  \xC2\xB7  Drag to pan  "
-                     "\xC2\xB7  Double-click to reset",
-                     280.0f, cy, sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
-                                      VAlign::Middle));
+            drawText("FFT spectrum  \xC2\xB7  Press F to return to time view", 18.0f, cy,
+                     sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
+                          VAlign::Middle));
+        }
+    } else if (hasPointer && layout.plot.contains(mouse_)) {
+        if (dragMode_ == DragMode::TriggerLevel) {
+            drawText("Trigger level " + formatFixedVoltage(request_.trigger.levelVolts, 2, true),
+                     18.0f, cy, mono(10.0f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
+                                     VAlign::Middle));
+            drawText("Release to apply and recapture", 180.0f, cy,
+                     sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
+                          VAlign::Middle));
+        } else if (dragMode_ == DragMode::TriggerPosition) {
+            drawText("Trigger position " + std::to_string(request_.trigger.positionPercent) + " %",
+                     18.0f, cy, mono(10.0f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
+                                     VAlign::Middle));
+            drawText("Release to apply and recapture", 200.0f, cy,
+                     sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
+                          VAlign::Middle));
+        } else {
+            const double t = std::clamp(view_.timeAtX(mouse_.x, layout.plot), view_.xMin, view_.xMax);
+            const double v = std::clamp(view_.voltageAtY(mouse_.y, layout.plot), view_.yMin,
+                                        view_.yMax);
+            drawText("t " + formatSi(t, "s", 3, true), 18.0f, cy, mono(10.0f, theme::textSecondary,
+                                                                     FontWeight::Medium, HAlign::Left,
+                                                                     VAlign::Middle));
+            drawText("V " + formatSi(v, "V", 3, true), 152.0f, cy,
+                     mono(10.0f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
+                          VAlign::Middle));
+            if (hoveredChannel_ >= 0 &&
+                static_cast<size_t>(hoveredChannel_) < capture_->channels.size()) {
+                const Channel& channel = capture_->channels[static_cast<size_t>(hoveredChannel_)];
+                backend_.fillCircle({280.0f, cy}, 3.2f, channel.color);
+                drawText(channel.name + "  \xC2\xB7  Drag trace to move it", 290.0f, cy,
+                         sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
+                              VAlign::Middle));
+            } else {
+                drawText("Scroll to zoom  \xC2\xB7  Shift+scroll for voltage  \xC2\xB7  Drag to pan  "
+                         "\xC2\xB7  F: FFT",
+                         280.0f, cy, sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
+                                          VAlign::Middle));
+            }
         }
     } else if (hasPointer) {
         drawText("Overview  \xC2\xB7  Drag the highlighted window, resize from its left/right edge",
@@ -1390,8 +1949,8 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
         drawText("Source error: " + sourceError_, 32.0f, cy,
                  sans(10.4f, theme::danger, FontWeight::Medium, HAlign::Left, VAlign::Middle));
         backend_.popClip();
-    } else if (running_ || (captureSource_ && (isCaptureBusy() || singleShotPending_))) {
-        drawText(captureSource_ ? "DSCope acquiring" : "Acquiring", 18.0f, cy,
+    } else if (running_ || isCaptureBusy() || forceRecapture_) {
+        drawText("DSCope acquiring", 18.0f, cy,
                  sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left, VAlign::Middle));
     } else {
         drawText("Acquisition paused  \xC2\xB7  Press Space to resume", 18.0f, cy,
@@ -1435,29 +1994,45 @@ App::ButtonVisual App::buttonVisual(const Rect& rect, Action action, int channel
 void App::drawTextButton(const Rect& rect, std::string_view label, Action action, bool primary,
                          int channel) {
     const ButtonVisual visual = buttonVisual(rect, action, channel);
-    Color fill;
-    Color borderColor;
     Color textColor;
     if (primary) {
-        fill = visual.pressed ? theme::accentStrong : theme::accent;
-        borderColor = fill;
-        textColor = theme::accentInk;
+        const Color fill = visual.pressed ? theme::accentStrong
+                                          : (visual.hovered
+                                                 ? mix(theme::accent, Color(255, 255, 255), 0.14f)
+                                                 : theme::accent);
         backend_.fillRoundedRect(rect, 3.5f, fill);
+        textColor = theme::accentInk;
     } else {
-        fill = visual.pressed ? theme::buttonPressed
-                              : (visual.hovered ? theme::buttonHover : Color(0, 0, 0, 0));
-        borderColor = visual.hovered ? theme::borderStrong : theme::border;
+        if (visual.pressed) {
+            backend_.fillRoundedRect(rect, 3.5f, theme::buttonPressed);
+        } else if (visual.hovered) {
+            backend_.fillRoundedRect(rect, 3.5f, theme::button);
+        }
         textColor = visual.pressed ? theme::accent
                                    : (visual.hovered ? theme::text : theme::textSecondary);
-        if (fill.a > 0) {
-            backend_.fillRoundedRect(rect, 3.5f, fill);
-        }
-        if (visual.hovered || visual.pressed) {
-            backend_.strokeRoundedRect(rect, 3.5f, borderColor, 1.0f);
-        }
     }
     drawCaps(label, rect.centerX(), rect.centerY() + 0.5f, 8.3f, textColor, FontWeight::SemiBold,
              HAlign::Center, VAlign::Middle, 0.95f);
+    addTarget(action, rect, channel);
+}
+
+void App::drawChoiceChip(const Rect& rect, std::string_view label, bool active, Action action,
+                         int channel, Color accent) {
+    const ButtonVisual visual = buttonVisual(rect, action, channel);
+    Color fill;
+    Color textColor;
+    if (active) {
+        // Solid accent block with dark ink: no outline and no translucent fill.
+        fill = accent;
+        textColor = theme::accentInk;
+    } else {
+        fill = visual.pressed ? theme::buttonPressed
+                              : (visual.hovered ? theme::buttonHover : theme::button);
+        textColor = visual.hovered ? theme::text : theme::textSecondary;
+    }
+    backend_.fillRoundedRect(rect, 3.0f, fill);
+    drawCaps(label, rect.centerX(), rect.centerY() + 0.5f, 8.1f, textColor, FontWeight::SemiBold,
+             HAlign::Center, VAlign::Middle, 0.85f);
     addTarget(action, rect, channel);
 }
 
@@ -1517,6 +2092,8 @@ void App::stopCaptureWorker() {
 
 void App::captureWorkerLoop() {
     for (;;) {
+        CaptureRequest requestCopy;
+        uint64_t requestVersion = 0;
         {
             std::unique_lock<std::mutex> lock(captureMutex_);
             captureCv_.wait(lock, [this] { return captureWorkerStop_ || captureRequested_; });
@@ -1525,12 +2102,14 @@ void App::captureWorkerLoop() {
             }
             captureRequested_ = false;
             captureInFlight_ = true;
+            requestCopy = pendingRequest_;
+            requestVersion = pendingRequestVersion_;
         }
 
         std::string error;
         std::shared_ptr<Capture> result;
         if (captureSource_) {
-            result = captureSource_->acquire(&error);
+            result = captureSource_->acquire(requestCopy, &error);
         } else {
             error = "capture source is not available";
         }
@@ -1541,6 +2120,7 @@ void App::captureWorkerLoop() {
             captureResult_ = std::move(result);
             captureResultError_ = std::move(error);
             captureResultReady_ = true;
+            captureResultVersion_ = requestVersion;
         }
     }
 }
@@ -1554,6 +2134,8 @@ void App::requestHardwareCapture() {
         if (captureWorkerStop_ || captureRequested_ || captureInFlight_ || captureResultReady_) {
             return;
         }
+        pendingRequest_ = request_;
+        pendingRequestVersion_ = configVersion_;
         captureRequested_ = true;
     }
     captureCv_.notify_one();
@@ -1571,6 +2153,7 @@ bool App::pollCaptureResult(uint64_t nowNs) {
     std::shared_ptr<Capture> result;
     std::string error;
     bool ready = false;
+    uint64_t readyVersion = 0;
     {
         std::lock_guard<std::mutex> lock(captureMutex_);
         if (captureResultReady_) {
@@ -1579,29 +2162,251 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             captureResult_.reset();
             error = std::move(captureResultError_);
             captureResultError_.clear();
+            readyVersion = captureResultVersion_;
             captureResultReady_ = false;
         }
     }
     if (!ready) {
         return false;
     }
-    singleShotPending_ = false;
     if (result) {
-        if (capture_) {
-            copyDisplayState(*capture_, *result);
+        std::string keepSelection;
+        if (capture_ && selected_ >= 0 &&
+            static_cast<size_t>(selected_) < capture_->channels.size()) {
+            keepSelection = capture_->channels[static_cast<size_t>(selected_)].name;
         }
+        for (const Channel& channel : capture_->channels) {
+            if (channel.name == "MATH") {
+                mathOffset_ = channel.offset;
+                mathEnabled_ = channel.enabled;
+            }
+        }
+        copyDisplayState(*capture_, *result);
         capture_ = std::move(result);
+        selected_ = std::clamp(selected_, -1,
+                               static_cast<int>(capture_->channels.size()) - 1);
+        applyMathChannel();
+        if (!keepSelection.empty()) {
+            for (size_t i = 0; i < capture_->channels.size(); ++i) {
+                if (capture_->channels[i].name == keepSelection) {
+                    selected_ = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        appliedRequestVersion_ = readyVersion;
+        if (forceRecapture_ && appliedRequestVersion_ == configVersion_) {
+            forceRecapture_ = false;
+        }
+        if (pendingAutoFit_ && readyVersion >= pendingAutoFitVersion_) {
+            view_ = defaultView();
+            pendingAutoFit_ = false;
+            fftAutoView_ = true;
+        }
         sourceError_.clear();
         lastAcquireNs_ = nowNs;
         statsDirty_ = true;
+        spectrumDirty_ = true;
         nextAcquireNs_ = nowNs + 120'000'000ULL;
         return true;
     }
     sourceError_ = error.empty() ? "capture failed" : error;
     running_ = false;
+    forceRecapture_ = false;
     SDL_Log("SmoothView: capture source error: %s", sourceError_.c_str());
     nextAcquireNs_ = nowNs + 500'000'000ULL;
     return false;
+}
+
+void App::markConfigChanged(bool recapture) {
+    ++configVersion_;
+    if (!recapture) {
+        return;
+    }
+    const uint64_t now = SDL_GetTicksNS();
+    if (running_) {
+        const uint64_t target = now + 30'000'000ULL;
+        if (nextAcquireNs_ == 0 || target < nextAcquireNs_) {
+            nextAcquireNs_ = target;
+        }
+    } else {
+        forceRecapture_ = true;
+        if (dragMode_ == DragMode::None && !mouseDown_ && !isCaptureBusy()) {
+            requestHardwareCapture();
+        }
+    }
+}
+
+void App::applyMathChannel() {
+    if (!capture_) {
+        return;
+    }
+    std::string selectedName;
+    if (selected_ >= 0 && static_cast<size_t>(selected_) < capture_->channels.size()) {
+        selectedName = capture_->channels[static_cast<size_t>(selected_)].name;
+    }
+    for (const Channel& channel : capture_->channels) {
+        if (channel.name == "MATH") {
+            mathOffset_ = channel.offset;
+            mathEnabled_ = channel.enabled;
+        }
+    }
+    auto& channels = capture_->channels;
+    channels.erase(std::remove_if(channels.begin(), channels.end(),
+                                  [](const Channel& c) { return c.name == "MATH"; }),
+                   channels.end());
+    if (mathOp_ != MathOp::Off && channels.size() >= 2) {
+        std::vector<float> result;
+        if (computeMathSamples(mathOp_, channels[0].samples, channels[1].samples, result)) {
+            Channel math;
+            math.name = "MATH";
+            math.subtitle = mathOpSubtitle(mathOp_);
+            math.color = Color::fromHex(0xB58CFF);
+            math.enabled = mathEnabled_;
+            math.offset = mathOffset_;
+            math.samples = std::move(result);
+            channels.push_back(std::move(math));
+        }
+    }
+    bool restored = selectedName.empty();
+    if (!selectedName.empty()) {
+        for (size_t i = 0; i < channels.size(); ++i) {
+            if (channels[i].name == selectedName) {
+                selected_ = static_cast<int>(i);
+                restored = true;
+                break;
+            }
+        }
+    }
+    if (!restored) {
+        selected_ = std::clamp(selected_, -1, static_cast<int>(channels.size()) - 1);
+    }
+    statsDirty_ = true;
+    spectrumDirty_ = true;
+}
+
+void App::toggleFftMode() {
+    plotMode_ = plotMode_ == PlotMode::Time ? PlotMode::Fft : PlotMode::Time;
+    hoveredChannel_ = -1;
+    triggerLevelHit_ = Rect{};
+    triggerPositionHit_ = Rect{};
+    if (plotMode_ == PlotMode::Fft) {
+        spectrumDirty_ = true;
+        fftAutoView_ = true;
+    }
+    updateCursor();
+}
+
+Viewport& App::activeView() { return plotMode_ == PlotMode::Fft ? fftView_ : view_; }
+const Viewport& App::activeView() const { return plotMode_ == PlotMode::Fft ? fftView_ : view_; }
+
+int App::triggerChannelIndex() const {
+    if (request_.trigger.source == TriggerSource::Ch1 && capture_ &&
+        capture_->channels.size() > 1) {
+        return 1;
+    }
+    return 0;
+}
+
+double App::triggerChannelOffset() const {
+    if (!capture_ || capture_->channels.empty()) {
+        return 0.0;
+    }
+    const int index = std::clamp(triggerChannelIndex(), 0,
+                                 static_cast<int>(capture_->channels.size()) - 1);
+    return capture_->channels[static_cast<size_t>(index)].offset;
+}
+
+void App::recomputeSpectrum() {
+    spectrumDirty_ = false;
+    if (!capture_ || selected_ < 0 ||
+        static_cast<size_t>(selected_) >= capture_->channels.size()) {
+        spectrum_ = SpectrumResult{};
+        return;
+    }
+    const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
+    spectrum_ = computeSpectrum(channel, capture_->sampleRate, view_.xMin, view_.xMax, 262144);
+    if (spectrum_.valid && fftAutoView_) {
+        const double nyquist = capture_->sampleRate * 0.5;
+        double span = std::max(20.0 * spectrum_.peakFrequency, 20.0 * spectrum_.resolutionHz);
+        span = std::clamp(span, std::max(4.0 * spectrum_.resolutionHz, 1e-3), nyquist);
+        fftView_.xMin = 0.0;
+        fftView_.xMax = span;
+        fftView_.yMin = std::min(-120.0, spectrum_.peakDbv - 80.0);
+        fftView_.yMax = std::max(10.0, spectrum_.peakDbv + 10.0);
+        clampFftView();
+        fftAutoView_ = false;
+    }
+}
+
+void App::clampFftView() {
+    const double nyquist = capture_ && capture_->sampleRate > 0.0 ? capture_->sampleRate * 0.5 : 1.0;
+    const double resolution = spectrum_.valid && spectrum_.resolutionHz > 0.0
+                                  ? spectrum_.resolutionHz
+                                  : nyquist / 1024.0;
+    if (!(fftView_.xMax > fftView_.xMin)) {
+        fftView_.xMax = fftView_.xMin + nyquist;
+    }
+    if (!(fftView_.yMax > fftView_.yMin)) {
+        fftView_.yMax = fftView_.yMin + 100.0;
+    }
+    const double minSpanX = std::max(resolution * 0.5, 1e-3);
+    const double maxSpanX = nyquist;
+    double spanX = fftView_.spanX();
+    if (spanX < minSpanX) {
+        const double center = (fftView_.xMin + fftView_.xMax) * 0.5;
+        spanX = minSpanX;
+        fftView_.xMin = center - spanX * 0.5;
+        fftView_.xMax = center + spanX * 0.5;
+    } else if (spanX > maxSpanX) {
+        const double center = (fftView_.xMin + fftView_.xMax) * 0.5;
+        spanX = maxSpanX;
+        fftView_.xMin = center - spanX * 0.5;
+        fftView_.xMax = center + spanX * 0.5;
+    }
+    if (spanX >= nyquist) {
+        fftView_.xMin = 0.0;
+        fftView_.xMax = nyquist;
+    } else {
+        if (fftView_.xMin < 0.0) {
+            fftView_.xMin = 0.0;
+            fftView_.xMax = spanX;
+        }
+        if (fftView_.xMax > nyquist) {
+            fftView_.xMax = nyquist;
+            fftView_.xMin = nyquist - spanX;
+        }
+    }
+
+    const double minSpanY = 6.0;
+    const double maxSpanY = 240.0;
+    double spanY = fftView_.spanY();
+    if (spanY < minSpanY) {
+        const double center = (fftView_.yMin + fftView_.yMax) * 0.5;
+        spanY = minSpanY;
+        fftView_.yMin = center - spanY * 0.5;
+        fftView_.yMax = center + spanY * 0.5;
+    } else if (spanY > maxSpanY) {
+        const double center = (fftView_.yMin + fftView_.yMax) * 0.5;
+        spanY = maxSpanY;
+        fftView_.yMin = center - spanY * 0.5;
+        fftView_.yMax = center + spanY * 0.5;
+    }
+    const double yLo = -200.0;
+    const double yHi = 60.0;
+    if (spanY >= yHi - yLo) {
+        fftView_.yMin = -150.0;
+        fftView_.yMax = 30.0;
+    } else {
+        if (fftView_.yMin < yLo) {
+            fftView_.yMin = yLo;
+            fftView_.yMax = yLo + spanY;
+        }
+        if (fftView_.yMax > yHi) {
+            fftView_.yMax = yHi;
+            fftView_.yMin = yHi - spanY;
+        }
+    }
 }
 
 Viewport App::defaultView() const {
@@ -1657,7 +2462,119 @@ Viewport App::defaultView() const {
     return view;
 }
 
+void App::autoSet() {
+    if (!capture_ || !captureSource_ || capture_->channels.empty()) {
+        return;
+    }
+
+    const double oldDuration = std::max(capture_->duration(), 1e-9);
+    const double oldRate = std::max(capture_->sampleRate, 1.0);
+
+    // Pick a reference channel: the selected trace when possible, otherwise
+    // the first enabled hardware channel that reports a period.
+    auto channelFrequency = [&](int index) {
+        if (index < 0 || static_cast<size_t>(index) >= capture_->channels.size()) {
+            return 0.0;
+        }
+        const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+        if (!channel.enabled || channel.samples.empty()) {
+            return 0.0;
+        }
+        const Measurements m = measureVisible(channel, oldRate, 0.0, oldDuration);
+        return m.valid ? m.frequency : 0.0;
+    };
+    double frequency = channelFrequency(selected_);
+    if (!(frequency > 0.0)) {
+        for (int i = 0; i < static_cast<int>(capture_->channels.size()) && i < 2; ++i) {
+            frequency = channelFrequency(i);
+            if (frequency > 0.0) {
+                break;
+            }
+        }
+    }
+
+    // Horizontal auto range: show about eight periods at the highest supported
+    // sample rate that fits within a responsive record length. With no
+    // detectable period keep the current record duration.
+    constexpr double kTargetCycles = 8.0;
+    constexpr uint64_t kAutoMaxSamples = 524'288; // 512 Ki samples/channel
+    double targetDuration = frequency > 0.0 ? kTargetCycles / frequency : oldDuration;
+    targetDuration = std::clamp(targetDuration, 10e-6, 2.0);
+
+    uint64_t bestRate = kCaptureSampleRateChoicesHz[0];
+    for (uint64_t rate : kCaptureSampleRateChoicesHz) {
+        if (static_cast<double>(rate) * targetDuration <=
+            static_cast<double>(kAutoMaxSamples)) {
+            bestRate = rate;
+        } else {
+            break;
+        }
+    }
+    uint64_t samples = static_cast<uint64_t>(
+        std::llround(static_cast<double>(bestRate) * targetDuration));
+    samples = (samples + 1023ULL) & ~1023ULL;
+    samples = std::clamp<uint64_t>(samples, 8192ULL, kAutoMaxSamples);
+
+    CaptureRequest next = request_;
+    next.sampleRateHz = bestRate;
+    next.samplesPerChannel = samples;
+
+    // Vertical auto range for each enabled hardware channel: pick the most
+    // sensitive V/div that keeps the full swing with margin, and move the
+    // front-end zero so the signal midpoint sits near mid-ADC. This uses the
+    // 8-bit converter's range instead of only zooming the drawn trace.
+    constexpr double kScreenDivs = 8.0; // leave one division of headroom
+    constexpr double kMaxCenterDivs = 4.3;
+    for (int ch = 0; ch < 2 && static_cast<size_t>(ch) < capture_->channels.size(); ++ch) {
+        const Channel& channel = capture_->channels[static_cast<size_t>(ch)];
+        if (!channel.enabled || channel.samples.empty()) {
+            continue;
+        }
+        const Measurements m = measureVisible(channel, oldRate, 0.0, oldDuration);
+        if (!m.valid) {
+            continue;
+        }
+        const double span = std::max(0.0, m.maximum - m.minimum);
+        const double center = (m.maximum + m.minimum) * 0.5;
+        uint16_t chosenMv = kCaptureVdivChoicesMv[0];
+        for (uint16_t mv : kCaptureVdivChoicesMv) {
+            const double voltsPerDiv = static_cast<double>(mv) / 1000.0;
+            if (span <= kScreenDivs * voltsPerDiv &&
+                std::abs(center) <= kMaxCenterDivs * voltsPerDiv) {
+                chosenMv = mv;
+                break;
+            }
+            chosenMv = mv; // fall back to the largest scale
+        }
+        const double voltsPerCount =
+            static_cast<double>(chosenMv) * 10.0 / 235.0 / 1000.0;
+        const long offset =
+            std::lround(128.0 + (voltsPerCount > 0.0 ? center / voltsPerCount : 0.0));
+        next.channels[ch].vdivMv = chosenMv;
+        next.channels[ch].offsetCode =
+            static_cast<uint16_t>(std::clamp<long>(offset, 10, 245));
+    }
+    next.vdivMv = next.channels[0].vdivMv ? next.channels[0].vdivMv : next.vdivMv;
+
+    request_ = next;
+    markConfigChanged(true);
+    // Wait for the matching capture before refitting the view, so a stale
+    // in-flight frame cannot overwrite the new timebase.
+    pendingAutoFitVersion_ = configVersion_;
+    pendingAutoFit_ = true;
+    fftAutoView_ = true;
+    spectrumDirty_ = true;
+}
+
 void App::fitX() {
+    if (plotMode_ == PlotMode::Fft) {
+        if (spectrum_.valid) {
+            fftView_.xMin = 0.0;
+            fftView_.xMax = static_cast<double>(spectrum_.freqHz.back());
+            clampFftView();
+        }
+        return;
+    }
     if (!capture_) {
         return;
     }
@@ -1669,6 +2586,13 @@ void App::fitX() {
 }
 
 void App::fitY(bool visibleOnly) {
+    if (plotMode_ == PlotMode::Fft) {
+        fftView_.yMin = -150.0;
+        fftView_.yMax = 10.0;
+        clampFftView();
+        fftAutoView_ = false;
+        return;
+    }
     if (!capture_) {
         return;
     }
@@ -1702,17 +2626,41 @@ void App::fitY(bool visibleOnly) {
 }
 
 void App::resetView() {
+    if (plotMode_ == PlotMode::Fft) {
+        fftAutoView_ = true;
+        recomputeSpectrum();
+        return;
+    }
     view_ = defaultView();
     statsDirty_ = true;
 }
 
 void App::zoomX(double factor, float anchorX) {
-    if (!capture_ || !(factor > 0.0)) {
+    if (!(factor > 0.0)) {
+        return;
+    }
+    const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
+    const float ax = std::clamp(anchorX, plot.x, plot.right());
+    if (plotMode_ == PlotMode::Fft) {
+        if (!spectrum_.valid) {
+            return;
+        }
+        const double anchorFreq = fftView_.timeAtX(ax, plot);
+        const double oldSpan = fftView_.spanX();
+        const double nyquist = static_cast<double>(spectrum_.freqHz.back());
+        const double minSpan = std::max(spectrum_.resolutionHz * 0.5, 1e-3);
+        const double newSpan = std::clamp(oldSpan * factor, minSpan, nyquist);
+        const double ratio = newSpan / oldSpan;
+        fftView_.xMin = anchorFreq - (anchorFreq - fftView_.xMin) * ratio;
+        fftView_.xMax = fftView_.xMin + newSpan;
+        clampFftView();
+        fftAutoView_ = false;
+        return;
+    }
+    if (!capture_) {
         return;
     }
     const double duration = std::max(capture_->duration(), 1e-9);
-    const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
-    const float ax = std::clamp(anchorX, plot.x, plot.right());
     const double anchorTime = view_.timeAtX(ax, plot);
     const double oldSpan = view_.spanX();
     const double minSpan = std::max(duration / 250'000.0, 8.0 / std::max(capture_->sampleRate, 1.0));
@@ -1731,11 +2679,23 @@ void App::zoomY(double factor, float anchorY) {
     }
     const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
     const float ay = std::clamp(anchorY, plot.y, plot.bottom());
+    if (plotMode_ == PlotMode::Fft) {
+        if (!spectrum_.valid) {
+            return;
+        }
+        const double anchorDb = fftView_.voltageAtY(ay, plot);
+        const double oldSpan = fftView_.spanY();
+        const double newSpan = std::clamp(oldSpan * factor, 6.0, 240.0);
+        const double ratio = newSpan / oldSpan;
+        fftView_.yMin = anchorDb - (anchorDb - fftView_.yMin) * ratio;
+        fftView_.yMax = fftView_.yMin + newSpan;
+        clampFftView();
+        fftAutoView_ = false;
+        return;
+    }
     const double anchorVoltage = view_.voltageAtY(ay, plot);
     const double oldSpan = view_.spanY();
-    const double minSpan = 0.02;
-    const double maxSpan = 80.0;
-    const double newSpan = std::clamp(oldSpan * factor, minSpan, maxSpan);
+    const double newSpan = std::clamp(oldSpan * factor, 0.02, 80.0);
     const double ratio = newSpan / oldSpan;
     view_.yMin = anchorVoltage - (anchorVoltage - view_.yMin) * ratio;
     view_.yMax = view_.yMin + newSpan;
@@ -1747,11 +2707,17 @@ void App::panXByPixels(float dx) {
     if (!capture_ || !hasLayout_) {
         return;
     }
-    const double units = view_.spanX() / std::max(1.0f, lastLayout_.plot.w);
-    view_.xMin -= static_cast<double>(dx) * units;
-    view_.xMax -= static_cast<double>(dx) * units;
-    clampView();
-    statsDirty_ = true;
+    Viewport& vp = activeView();
+    const double units = vp.spanX() / std::max(1.0f, lastLayout_.plot.w);
+    vp.xMin -= static_cast<double>(dx) * units;
+    vp.xMax -= static_cast<double>(dx) * units;
+    if (plotMode_ == PlotMode::Fft) {
+        clampFftView();
+        fftAutoView_ = false;
+    } else {
+        clampView();
+        statsDirty_ = true;
+    }
 }
 
 void App::clampView() {
@@ -1973,9 +2939,10 @@ void App::updateCursor() {
     CursorKind kind = CursorKind::Default;
     if (dragMode_ == DragMode::Pan) {
         kind = CursorKind::Grab;
-    } else if (dragMode_ == DragMode::MoveChannel) {
+    } else if (dragMode_ == DragMode::MoveChannel || dragMode_ == DragMode::TriggerLevel) {
         kind = CursorKind::NSResize;
-    } else if (dragMode_ == DragMode::OverviewLeft || dragMode_ == DragMode::OverviewRight) {
+    } else if (dragMode_ == DragMode::OverviewLeft || dragMode_ == DragMode::OverviewRight ||
+               dragMode_ == DragMode::TriggerPosition) {
         kind = CursorKind::EWResize;
     } else if (dragMode_ == DragMode::OverviewMove) {
         kind = CursorKind::Grab;
@@ -1984,7 +2951,17 @@ void App::updateCursor() {
             kind = CursorKind::Pointer;
         } else if (hasLayout_) {
             const Layout& layout = lastLayout_;
-            if (layout.overview.contains(mouse_)) {
+            if (layout.plot.contains(mouse_)) {
+                if (plotMode_ == PlotMode::Fft) {
+                    kind = CursorKind::Grab;
+                } else if (triggerPositionHit_.contains(mouse_)) {
+                    kind = CursorKind::EWResize;
+                } else if (triggerLevelHit_.contains(mouse_)) {
+                    kind = CursorKind::NSResize;
+                } else {
+                    kind = hoveredChannel_ >= 0 ? CursorKind::NSResize : CursorKind::Grab;
+                }
+            } else if (plotMode_ == PlotMode::Time && layout.overview.contains(mouse_)) {
                 const Rect visible = overviewViewportRect(layout);
                 if (std::abs(mouse_.x - visible.x) <= 7.0f ||
                     std::abs(mouse_.x - visible.right()) <= 7.0f) {
@@ -1992,8 +2969,6 @@ void App::updateCursor() {
                 } else {
                     kind = CursorKind::Grab;
                 }
-            } else if (layout.plot.contains(mouse_)) {
-                kind = hoveredChannel_ >= 0 ? CursorKind::NSResize : CursorKind::Grab;
             }
         }
     }
@@ -2008,7 +2983,8 @@ void App::updateCursor() {
 }
 
 int App::hitTestChannel(Vec2 point) const {
-    if (!capture_ || !hasLayout_ || !lastLayout_.plot.contains(point)) {
+    if (!capture_ || !hasLayout_ || !lastLayout_.plot.contains(point) ||
+        plotMode_ != PlotMode::Time) {
         return -1;
     }
     const Rect& plot = lastLayout_.plot;
@@ -2050,20 +3026,23 @@ void App::activateTarget(const HitTarget& target) {
         running_ = !running_;
         const uint64_t now = SDL_GetTicksNS();
         if (running_) {
-            singleShotPending_ = false;
+            forceRecapture_ = false;
             nextAcquireNs_ = now + 30'000'000ULL;
             lastAcquireNs_ = now;
         } else {
-            singleShotPending_ = false;
+            forceRecapture_ = false;
         }
         break;
     }
     case Action::SingleShot:
         running_ = false;
-        singleShotPending_ = true;
+        forceRecapture_ = true;
         if (!isCaptureBusy()) {
             requestHardwareCapture();
         }
+        break;
+    case Action::AutoSet:
+        autoSet();
         break;
     case Action::FitX:
         fitX();
@@ -2074,11 +3053,18 @@ void App::activateTarget(const HitTarget& target) {
     case Action::ResetView:
         resetView();
         break;
+    case Action::ToggleFft:
+        toggleFftMode();
+        break;
     case Action::SelectChannel:
         if (capture_ && target.channel >= 0 &&
             static_cast<size_t>(target.channel) < capture_->channels.size()) {
             selected_ = target.channel;
             statsDirty_ = true;
+            spectrumDirty_ = true;
+            if (plotMode_ == PlotMode::Fft) {
+                fftAutoView_ = true;
+            }
         }
         break;
     case Action::ToggleChannel:
@@ -2092,6 +3078,60 @@ void App::activateTarget(const HitTarget& target) {
             }
         }
         break;
+    case Action::ToggleCoupling:
+        if (target.channel >= 0 && target.channel < 2) {
+            request_.channels[target.channel].acCoupling =
+                !request_.channels[target.channel].acCoupling;
+            markConfigChanged(true);
+        }
+        break;
+    case Action::SetMathOp:
+        if (target.channel >= 0 && target.channel <= static_cast<int>(MathOp::Divide)) {
+            mathOp_ = static_cast<MathOp>(target.channel);
+            applyMathChannel();
+            if (plotMode_ == PlotMode::Fft) {
+                fftAutoView_ = true;
+            }
+        }
+        break;
+    case Action::SetTriggerSource:
+        if (target.channel >= 0 && target.channel <= static_cast<int>(TriggerSource::Ch0OrCh1)) {
+            request_.trigger.source = static_cast<TriggerSource>(target.channel);
+            markConfigChanged(true);
+        }
+        break;
+    case Action::SetTriggerSlope:
+        request_.trigger.falling = target.channel == 1;
+        markConfigChanged(true);
+        break;
+    case Action::AdjustTriggerLevel: {
+        const double next = std::clamp(request_.trigger.levelVolts +
+                                           static_cast<double>(target.channel) * 0.1,
+                                       -20.0, 20.0);
+        if (std::abs(next - request_.trigger.levelVolts) > 1e-9) {
+            request_.trigger.levelVolts = next;
+            markConfigChanged(true);
+        }
+        break;
+    }
+    case Action::AdjustHoldoff: {
+        const int64_t delta = static_cast<int64_t>(target.channel) * 100'000LL; // 100 us steps
+        const uint64_t next = static_cast<uint64_t>(std::clamp<int64_t>(
+            static_cast<int64_t>(request_.trigger.holdoffNs) + delta, 0LL, 5'000'000LL));
+        if (next != request_.trigger.holdoffNs) {
+            request_.trigger.holdoffNs = next;
+            markConfigChanged(true);
+        }
+        break;
+    }
+    case Action::AdjustMargin: {
+        const int next = std::clamp(static_cast<int>(request_.trigger.margin) + target.channel, 0, 15);
+        if (next != static_cast<int>(request_.trigger.margin)) {
+            request_.trigger.margin = static_cast<uint8_t>(next);
+            markConfigChanged(true);
+        }
+        break;
+    }
     case Action::None:
         break;
     }
@@ -2153,9 +3193,14 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
         return;
     }
 
-    // Double click on the plot resets the view, even if a trace is under the cursor.
+    // Double click on the plot resets the active view, even over a trace.
     if (event.clicks >= 2 && lastLayout_.plot.contains(mouse_) && targetAt(mouse_) == nullptr) {
-        resetView();
+        if (plotMode_ == PlotMode::Fft) {
+            fftAutoView_ = true;
+            recomputeSpectrum();
+        } else {
+            resetView();
+        }
         dragMode_ = DragMode::None;
         dragChannel_ = -1;
         mouseDown_ = false;
@@ -2175,26 +3220,50 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
 
     const Layout& layout = lastLayout_;
     if (layout.plot.contains(mouse_)) {
-        const int hit = hitTestChannel(mouse_);
-        if (hit >= 0) {
-            selected_ = hit;
-            statsDirty_ = true;
-            dragMode_ = DragMode::MoveChannel;
-            dragChannel_ = hit;
-            dragStartOffset_ = capture_->channels[static_cast<size_t>(hit)].offset;
-            dragStartMouse_ = mouse_;
-            mouseDown_ = true;
-            dragMoved_ = false;
-            hoveredChannel_ = hit;
-        } else {
+        if (plotMode_ == PlotMode::Fft) {
             dragMode_ = DragMode::Pan;
             dragChannel_ = -1;
-            dragStartView_ = view_;
+            dragStartView_ = fftView_;
             dragStartMouse_ = mouse_;
             mouseDown_ = true;
             dragMoved_ = false;
+        } else if (triggerPositionHit_.contains(mouse_)) {
+            dragMode_ = DragMode::TriggerPosition;
+            dragChannel_ = -1;
+            dragStartTriggerPosition_ = request_.trigger.positionPercent;
+            dragStartMouse_ = mouse_;
+            mouseDown_ = true;
+            dragMoved_ = false;
+        } else if (triggerLevelHit_.contains(mouse_)) {
+            dragMode_ = DragMode::TriggerLevel;
+            dragChannel_ = -1;
+            dragStartTriggerLevel_ = request_.trigger.levelVolts;
+            dragStartMouse_ = mouse_;
+            mouseDown_ = true;
+            dragMoved_ = false;
+        } else {
+            const int hit = hitTestChannel(mouse_);
+            if (hit >= 0) {
+                selected_ = hit;
+                statsDirty_ = true;
+                spectrumDirty_ = true;
+                dragMode_ = DragMode::MoveChannel;
+                dragChannel_ = hit;
+                dragStartOffset_ = capture_->channels[static_cast<size_t>(hit)].offset;
+                dragStartMouse_ = mouse_;
+                mouseDown_ = true;
+                dragMoved_ = false;
+                hoveredChannel_ = hit;
+            } else {
+                dragMode_ = DragMode::Pan;
+                dragChannel_ = -1;
+                dragStartView_ = view_;
+                dragStartMouse_ = mouse_;
+                mouseDown_ = true;
+                dragMoved_ = false;
+            }
         }
-    } else if (layout.overview.contains(mouse_)) {
+    } else if (plotMode_ == PlotMode::Time && layout.overview.contains(mouse_)) {
         const Rect visible = overviewViewportRect(layout);
         if (std::abs(mouse_.x - visible.x) <= 7.0f) {
             dragMode_ = DragMode::OverviewLeft;
@@ -2224,10 +3293,16 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
 
 void App::handleMouseUp(const SDL_MouseButtonEvent& event) {
     mouse_ = {event.x, event.y};
+    bool configChangedByDrag = false;
     if (dragMode_ == DragMode::Pan && !dragMoved_ && hasLayout_ &&
-        lastLayout_.plot.contains(mouse_)) {
+        plotMode_ == PlotMode::Time && lastLayout_.plot.contains(mouse_)) {
         selected_ = -1;
         statsDirty_ = true;
+        spectrumDirty_ = true;
+    }
+    if ((dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition) &&
+        dragMoved_) {
+        configChangedByDrag = true;
     }
     activeAction_ = Action::None;
     activeChannel_ = -1;
@@ -2235,6 +3310,9 @@ void App::handleMouseUp(const SDL_MouseButtonEvent& event) {
     dragChannel_ = -1;
     mouseDown_ = false;
     dragMoved_ = false;
+    if (configChangedByDrag) {
+        markConfigChanged(true);
+    }
     updateCursor();
 }
 
@@ -2258,15 +3336,27 @@ void App::handleMouseMotion(const SDL_MouseMotionEvent& event) {
 
     switch (dragMode_) {
     case DragMode::Pan: {
-        const double unitsX = dragStartView_.spanX() / std::max(1.0f, layout.plot.w);
-        const double unitsY = dragStartView_.spanY() / std::max(1.0f, layout.plot.h);
-        view_ = dragStartView_;
-        view_.xMin -= static_cast<double>(dx) * unitsX;
-        view_.xMax -= static_cast<double>(dx) * unitsX;
-        view_.yMin -= static_cast<double>(dy) * unitsY;
-        view_.yMax -= static_cast<double>(dy) * unitsY;
-        clampView();
-        statsDirty_ = true;
+        if (plotMode_ == PlotMode::Fft) {
+            fftView_ = dragStartView_;
+            const double unitsX = dragStartView_.spanX() / std::max(1.0f, layout.plot.w);
+            const double unitsY = dragStartView_.spanY() / std::max(1.0f, layout.plot.h);
+            fftView_.xMin -= static_cast<double>(dx) * unitsX;
+            fftView_.xMax -= static_cast<double>(dx) * unitsX;
+            fftView_.yMin -= static_cast<double>(dy) * unitsY;
+            fftView_.yMax -= static_cast<double>(dy) * unitsY;
+            clampFftView();
+            fftAutoView_ = false;
+        } else {
+            const double unitsX = dragStartView_.spanX() / std::max(1.0f, layout.plot.w);
+            const double unitsY = dragStartView_.spanY() / std::max(1.0f, layout.plot.h);
+            view_ = dragStartView_;
+            view_.xMin -= static_cast<double>(dx) * unitsX;
+            view_.xMax -= static_cast<double>(dx) * unitsX;
+            view_.yMin -= static_cast<double>(dy) * unitsY;
+            view_.yMax -= static_cast<double>(dy) * unitsY;
+            clampView();
+            statsDirty_ = true;
+        }
         break;
     }
     case DragMode::MoveChannel: {
@@ -2277,7 +3367,21 @@ void App::handleMouseMotion(const SDL_MouseMotionEvent& event) {
             channel.offset = std::clamp(dragStartOffset_ - static_cast<double>(dy) * unitsY,
                                         -30.0, 30.0);
             selected_ = dragChannel_;
+            spectrumDirty_ = true;
         }
+        break;
+    }
+    case DragMode::TriggerLevel: {
+        const double unitsY = view_.spanY() / std::max(1.0f, layout.plot.h);
+        request_.trigger.levelVolts =
+            std::clamp(dragStartTriggerLevel_ - static_cast<double>(dy) * unitsY, -20.0, 20.0);
+        break;
+    }
+    case DragMode::TriggerPosition: {
+        const int pct = dragStartTriggerPosition_ +
+                        static_cast<int>(std::lround(static_cast<double>(dx) /
+                                                     std::max(1.0f, layout.plot.w) * 100.0));
+        request_.trigger.positionPercent = std::clamp(pct, 1, 99);
         break;
     }
     case DragMode::OverviewMove: {
@@ -2353,7 +3457,7 @@ void App::handleMouseWheel(const SDL_MouseWheelEvent& event) {
     } else if (mouse_.x >= layout.plot.x && mouse_.x <= layout.plot.right() &&
                mouse_.y >= layout.plot.bottom() && mouse_.y <= layout.overviewHeader.bottom()) {
         zoomX(factor, std::clamp(mouse_.x, layout.plot.x, layout.plot.right()));
-    } else if (layout.overview.contains(mouse_)) {
+    } else if (plotMode_ == PlotMode::Time && layout.overview.contains(mouse_)) {
         zoomX(factor, layout.plot.centerX());
     } else {
         return;
@@ -2399,9 +3503,18 @@ void App::handleKeyDown(const SDL_KeyboardEvent& event) {
     case 'Y':
         fitY(true);
         break;
+    case 'a':
+    case 'A':
+        autoSet();
+        break;
+    case 'f':
+    case 'F':
+        toggleFftMode();
+        break;
     case SDLK_ESCAPE:
         selected_ = -1;
         statsDirty_ = true;
+        spectrumDirty_ = true;
         break;
     case '=':
     case '+':
@@ -2424,6 +3537,10 @@ void App::handleKeyDown(const SDL_KeyboardEvent& event) {
         if (capture_ && index < static_cast<int>(capture_->channels.size())) {
             selected_ = index;
             statsDirty_ = true;
+            spectrumDirty_ = true;
+            if (plotMode_ == PlotMode::Fft) {
+                fftAutoView_ = true;
+            }
         }
         break;
     }
@@ -2435,6 +3552,10 @@ void App::handleKeyDown(const SDL_KeyboardEvent& event) {
         if (capture_ && index < static_cast<int>(capture_->channels.size())) {
             selected_ = index;
             statsDirty_ = true;
+            spectrumDirty_ = true;
+            if (plotMode_ == PlotMode::Fft) {
+                fftAutoView_ = true;
+            }
         }
         break;
     }

@@ -30,6 +30,8 @@ constexpr uint16_t kZeroBaseAddr = 0x40;
 constexpr uint16_t kZeroBigAddr = 0x20;
 constexpr uint16_t kZeroBigBase = static_cast<uint16_t>(kZeroBigAddr << 8);
 
+constexpr int kVdivCount = static_cast<int>(sizeof(kU2P20VgaTable) / sizeof(kU2P20VgaTable[0]));
+
 struct FrontendConfig {
     uint16_t preoff = kDefaultPreoff;
     uint16_t vposTrans = kDefaultVposTrans;
@@ -38,12 +40,27 @@ struct FrontendConfig {
 };
 
 int vdivIndex(uint16_t vdivMv) {
-    for (size_t i = 0; i < sizeof(kU2P20VgaTable) / sizeof(kU2P20VgaTable[0]); ++i) {
+    for (int i = 0; i < kVdivCount; ++i) {
         if (kU2P20VgaTable[i].vdivMv == vdivMv) {
-            return static_cast<int>(i);
+            return i;
         }
     }
     return -1;
+}
+
+constexpr uint16_t clampOffsetCode(uint16_t code) {
+    return code < 10 ? 10 : (code > 245 ? 245 : code);
+}
+
+std::string formatVdiv(uint16_t vdivMv) {
+    char text[32];
+    if (vdivMv >= 1000) {
+        std::snprintf(text, sizeof(text), "%.3f V/div",
+                      static_cast<double>(vdivMv) / 1000.0);
+    } else {
+        std::snprintf(text, sizeof(text), "%u mV/div", vdivMv);
+    }
+    return text;
 }
 
 uint16_t readLe16(const uint8_t* p) {
@@ -59,9 +76,13 @@ struct DscopeSource::Impl {
     DscopeConfig config;
     uint32_t divider = 0;
     uint64_t actualSamples = 0;
+    uint64_t limitSamples = 0;
     size_t bufferSize = 0;
+    double actualSampleRate = 0.0;
+    uint16_t currentVdiv[kChannels] = {1000, 1000};
+    uint16_t currentOffset[kChannels] = {kDefaultOffset, kDefaultOffset};
     uint32_t captureCounter = 2000;
-    std::array<FrontendConfig, kChannels> frontend{};
+    std::array<std::array<FrontendConfig, kVdivCount>, kChannels> frontend{};
 
     ~Impl() { close(); }
 
@@ -260,17 +281,17 @@ struct DscopeSource::Impl {
     }
 
     bool loadFrontendConfig() {
-        const int index = vdivIndex(config.vdivMv);
+        bool anyEeprom = false;
         for (int ch = 0; ch < kChannels; ++ch) {
-            FrontendConfig& fe = frontend[static_cast<size_t>(ch)];
-            fe.preoff = kDefaultPreoff;
-            fe.vposTrans = kDefaultVposTrans;
-            fe.vgain = vgainForVdiv(config.vdivMv);
-            fe.fromEeprom = false;
-            if (index < 0) {
-                continue;
+            for (int i = 0; i < kVdivCount; ++i) {
+                FrontendConfig& fe = frontend[static_cast<size_t>(ch)][static_cast<size_t>(i)];
+                fe.preoff = kDefaultPreoff;
+                fe.vposTrans = kDefaultVposTrans;
+                fe.vgain = kU2P20VgaTable[i].vgain;
+                fe.fromEeprom = false;
             }
-            const uint16_t zeroAddr = static_cast<uint16_t>(kZeroBaseAddr + ch * (kZeroInfoSize + kVgaInfoSize));
+            const uint16_t zeroAddr =
+                static_cast<uint16_t>(kZeroBaseAddr + ch * (kZeroInfoSize + kVgaInfoSize));
             const uint16_t vgaAddr = static_cast<uint16_t>(zeroAddr + kZeroInfoSize);
             uint8_t zeroInfo[kZeroInfoSize] = {};
             uint8_t vgaInfo[kVgaInfoSize] = {};
@@ -284,21 +305,73 @@ struct DscopeSource::Impl {
                 vgaInfo[0] != vgaAddr) {
                 continue;
             }
-            const uint16_t preoff = readLe16(zeroInfo + 1 + 2 * index);
             const uint16_t vposTrans = readLe16(zeroInfo + 19);
-            const uint32_t vgain = static_cast<uint32_t>(readLe16(vgaInfo + 1 + 2 * index)) << 8;
-            if (vposTrans == 0 || vgain == 0) {
+            if (vposTrans == 0) {
                 continue;
             }
-            fe.preoff = preoff;
-            fe.vposTrans = vposTrans;
-            fe.vgain = vgain;
-            fe.fromEeprom = true;
+            for (int i = 0; i < kVdivCount; ++i) {
+                const uint16_t preoff = readLe16(zeroInfo + 1 + 2 * i);
+                const uint32_t vgain = static_cast<uint32_t>(readLe16(vgaInfo + 1 + 2 * i)) << 8;
+                if (vgain == 0) {
+                    continue;
+                }
+                FrontendConfig& fe = frontend[static_cast<size_t>(ch)][static_cast<size_t>(i)];
+                fe.preoff = preoff;
+                fe.vposTrans = vposTrans;
+                fe.vgain = vgain;
+                fe.fromEeprom = true;
+                anyEeprom = true;
+            }
         }
-        return frontend[0].fromEeprom || frontend[1].fromEeprom;
+        return anyEeprom;
     }
 
-    bool configureDso(std::string& error) {
+    const FrontendConfig& frontendFor(int ch, uint16_t vdivMv) const {
+        const int index = vdivIndex(vdivMv);
+        return frontend[static_cast<size_t>(ch)][static_cast<size_t>(std::max(0, index))];
+    }
+
+    bool prepareSettings(const CaptureRequest& request, std::string& error) {
+        uint64_t rate = request.sampleRateHz ? request.sampleRateHz : config.sampleRateHz;
+        if (rate < 10'000 || rate > 100'000'000) {
+            error = "unsupported sample rate " + std::to_string(rate) + " Hz";
+            return false;
+        }
+        uint64_t samples = request.samplesPerChannel ? request.samplesPerChannel
+                                                     : config.samplesPerChannel;
+        if (samples > kCaptureMaxSamplesPerChannel) {
+            samples = kCaptureMaxSamplesPerChannel;
+        }
+        if (samples < 1024) {
+            samples = 1024;
+        }
+        for (int ch = 0; ch < kChannels; ++ch) {
+            const uint16_t vdiv = request.channels[ch].vdivMv
+                                      ? request.channels[ch].vdivMv
+                                      : request.vdivMv;
+            if (vgainForVdiv(vdiv) == 0) {
+                error = "unsupported vertical scale " + std::to_string(vdiv) + " mV/div";
+                return false;
+            }
+            currentVdiv[ch] = vdiv;
+            currentOffset[ch] = clampOffsetCode(request.channels[ch].offsetCode);
+        }
+        divider = computeSampleDivider(static_cast<uint64_t>(kDsoModeMaxSampleRateHz), rate,
+                                       kChannels);
+        if (divider == 0) {
+            error = "invalid sample rate";
+            return false;
+        }
+        limitSamples = samples;
+        actualSamples = (samples + 1023ULL) & ~1023ULL;
+        actualSampleRate = static_cast<double>(kDsoModeMaxSampleRateHz) /
+                           static_cast<double>(divider) / static_cast<double>(kChannels);
+        bufferSize = static_cast<size_t>(
+            alignUp(actualSamples * 2 + kUsb2HeaderSize, 512));
+        return true;
+    }
+
+    bool configureDso(const CaptureRequest& request, std::string& error) {
         auto run = [&](uint64_t command, const char* what) {
             if (!dsoCommand(command)) {
                 error = std::string("DSO command failed: ") + what;
@@ -307,6 +380,9 @@ struct DscopeSource::Impl {
             return true;
         };
 
+        if (!prepareSettings(request, error)) {
+            return false;
+        }
         if (!writeByte(CtlDest::Stop, 0)) {
             error = "STOP command failed";
             return false;
@@ -320,8 +396,9 @@ struct DscopeSource::Impl {
             return false;
         }
         for (int ch = 0; ch < kChannels; ++ch) {
-            // Two-channel mode, DC coupling.
-            if (!run(0x0E00ULL + (static_cast<uint64_t>(ch) << 7) + 0x100ULL, "enable/coupling")) {
+            // Two-channel mode; AC leaves coupling bit 8 clear, DC sets it.
+            const bool ac = request.channels[ch].acCoupling;
+            if (!run(makeCouplingCommand(ch, ac), ac ? "AC coupling" : "DC coupling")) {
                 return false;
             }
         }
@@ -330,23 +407,34 @@ struct DscopeSource::Impl {
             return false;
         }
         for (int ch = 0; ch < kChannels; ++ch) {
-            const FrontendConfig& fe = frontend[static_cast<size_t>(ch)];
+            const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
             if (fe.vgain == 0) {
                 error = "unsupported vertical scale for DSCope U2P20";
                 return false;
             }
             if (!run(0x08ULL + (static_cast<uint64_t>(ch) << 7) + fe.vgain, "vdiv") ||
-                !run(makeOffsetCommand(ch, config.offset, fe.vposTrans, fe.preoff), "offset")) {
+                !run(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff),
+                     "offset")) {
                 return false;
             }
         }
-        if (!run(0x18ULL + (static_cast<uint64_t>(divider) << 8), "samplerate") ||
-            !run(0x20ULL, "trigger position") || !run(0x28ULL, "trigger slope") ||
-            !run(0x30ULL, "trigger source") ||
-            !run(0x38ULL + (static_cast<uint64_t>(kDefaultTriggerValue) << 8) +
-                     (static_cast<uint64_t>(kDefaultTriggerValue) << 16),
-                 "trigger value") ||
-            !run(0x40ULL + (8ULL << 8), "trigger margin") || !run(0x58ULL, "trigger holdoff")) {
+        if (!run(0x18ULL + (static_cast<uint64_t>(divider) << 8), "samplerate")) {
+            return false;
+        }
+
+        const TriggerSettings& trigger = request.trigger;
+        const uint32_t triggerHpos =
+            computeTriggerHpos(trigger.positionPercent, kChannels, limitSamples);
+        const uint8_t triggerCode[kChannels] = {
+            triggerCodeForVoltage(trigger.levelVolts, currentVdiv[0], currentOffset[0]),
+            triggerCodeForVoltage(trigger.levelVolts, currentVdiv[1], currentOffset[1])};
+        if (!run(makeTriggerPositionCommand(triggerHpos), "trigger position") ||
+            !run(makeTriggerSlopeCommand(trigger.falling), "trigger slope") ||
+            !run(makeTriggerSourceCommand(static_cast<uint8_t>(trigger.source), 0),
+                 "trigger source") ||
+            !run(makeTriggerValueCommand(triggerCode[0], triggerCode[1]), "trigger value") ||
+            !run(makeTriggerMarginCommand(trigger.margin), "trigger margin") ||
+            !run(makeTriggerHoldoffCommand(trigger.holdoffNs), "trigger holdoff")) {
             return false;
         }
         return true;
@@ -368,7 +456,7 @@ struct DscopeSource::Impl {
         setting.trigGlbHeader = 0x0701;
         setting.trigGlb = 0x0200; // 2 channels, 0 trigger stages
         setting.dsoCountHeader = 0x0802;
-        const uint64_t dsoCount = config.samplesPerChannel;
+        const uint64_t dsoCount = limitSamples;
         setting.dsoCntL = static_cast<uint16_t>(dsoCount & 0xFFFFu);
         setting.dsoCntH = static_cast<uint16_t>(dsoCount >> 16);
         setting.chEnHeader = 0x0A02;
@@ -421,8 +509,8 @@ struct DscopeSource::Impl {
         return true;
     }
 
-    std::shared_ptr<Capture> acquire(std::string& error) {
-        if (!configureDso(error)) {
+    std::shared_ptr<Capture> acquire(const CaptureRequest& request, std::string& error) {
+        if (!configureDso(request, error)) {
             return nullptr;
         }
         if (!arm(error)) {
@@ -430,9 +518,9 @@ struct DscopeSource::Impl {
         }
         // Reference driver re-sends vertical scale/offset after ARM.
         for (int ch = 0; ch < kChannels; ++ch) {
-            const FrontendConfig& fe = frontend[static_cast<size_t>(ch)];
+            const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
             dsoCommand(0x08ULL + (static_cast<uint64_t>(ch) << 7) + fe.vgain);
-            dsoCommand(makeOffsetCommand(ch, config.offset, fe.vposTrans, fe.preoff));
+            dsoCommand(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff));
         }
 
         std::vector<uint8_t> triggerBuffer(kUsb2HeaderSize, 0);
@@ -466,7 +554,7 @@ struct DscopeSource::Impl {
                     ", expected " + std::to_string(divider) + ")";
             return nullptr;
         }
-        const uint64_t sampleCount = decodedSampleCount(metadata, config.samplesPerChannel, kChannels);
+        const uint64_t sampleCount = decodedSampleCount(metadata, limitSamples, kChannels);
         const uint64_t firstSample = metadata.triggerOffset;
         const uint64_t payloadBytes = actualSamples * 2;
         if (sampleCount == 0 || (firstSample + sampleCount) * 2 > payloadBytes ||
@@ -478,28 +566,21 @@ struct DscopeSource::Impl {
         auto capture = std::make_shared<Capture>();
         capture->id = ++captureCounter;
         capture->sourceName = "DSCope U2P20";
-        capture->sampleRate = static_cast<double>(config.sampleRateHz);
+        capture->sampleRate = actualSampleRate;
         capture->channels.resize(kChannels);
 
-        char vdivText[32];
-        if (config.vdivMv >= 1000) {
-            std::snprintf(vdivText, sizeof(vdivText), "%.3f V/div",
-                          static_cast<double>(config.vdivMv) / 1000.0);
-        } else {
-            std::snprintf(vdivText, sizeof(vdivText), "%u mV/div", config.vdivMv);
-        }
         const Color colors[kChannels] = {Color::fromHex(0x4DD9FF), Color::fromHex(0xFFB454)};
         for (int ch = 0; ch < kChannels; ++ch) {
             Channel& channel = capture->channels[static_cast<size_t>(ch)];
             channel.name = "CH" + std::to_string(ch);
-            channel.subtitle = "DSCope input " + std::to_string(ch) + " \xC2\xB7 " + vdivText;
+            channel.subtitle = "DSCope input " + std::to_string(ch) + " \xC2\xB7 " +
+                               formatVdiv(currentVdiv[ch]);
             channel.color = colors[ch];
             channel.enabled = true;
             channel.offset = 0.0;
             channel.samples.resize(static_cast<size_t>(sampleCount));
         }
 
-        const float scale = voltageScaleVoltsPerCount(config.vdivMv);
         const int zero0 = metadata.hwOffset0;
         const int zero1 = metadata.hwOffset1;
         for (uint64_t i = 0; i < sampleCount; ++i) {
@@ -507,10 +588,10 @@ struct DscopeSource::Impl {
             const int raw0 = data[base];
             const int raw1 = data[base + 1];
             // DSView conversion: (hw_offset - raw) * vdiv * 10 / (ref_max-ref_min).
-            capture->channels[0].samples[static_cast<size_t>(i)] =
-                static_cast<float>((zero0 - raw0) * scale);
-            capture->channels[1].samples[static_cast<size_t>(i)] =
-                static_cast<float>((zero1 - raw1) * scale);
+            capture->channels[0].samples[static_cast<size_t>(i)] = static_cast<float>(
+                (zero0 - raw0) * voltageScaleVoltsPerCount(currentVdiv[0]));
+            capture->channels[1].samples[static_cast<size_t>(i)] = static_cast<float>(
+                (zero1 - raw1) * voltageScaleVoltsPerCount(currentVdiv[1]));
         }
         return capture;
     }
@@ -576,28 +657,30 @@ bool DscopeSource::open(std::string* errorOut) {
                      "front-end tables\n");
     }
 
-    impl_->divider = computeSampleDivider(static_cast<uint64_t>(kDsoModeMaxSampleRateHz),
-                                          config_.sampleRateHz, kChannels);
-    if (impl_->divider == 0) {
-        error = "invalid sample rate";
-        impl_.reset();
-        return false;
+    {
+        CaptureRequest defaults;
+        defaults.vdivMv = config_.vdivMv;
+        defaults.sampleRateHz = config_.sampleRateHz;
+        defaults.samplesPerChannel = config_.samplesPerChannel;
+        defaults.channels[0].offsetCode = config_.offset;
+        defaults.channels[1].offsetCode = config_.offset;
+        if (!impl_->prepareSettings(defaults, error)) {
+            impl_.reset();
+            return false;
+        }
     }
-    impl_->actualSamples = (config_.samplesPerChannel + 1023ULL) & ~1023ULL;
-    impl_->bufferSize = static_cast<size_t>(
-        alignUp(impl_->actualSamples * 2 + kUsb2HeaderSize, 512));
     opened_ = true;
     return true;
 }
 
-std::shared_ptr<Capture> DscopeSource::acquire(std::string* errorOut) {
+std::shared_ptr<Capture> DscopeSource::acquire(const CaptureRequest& request, std::string* errorOut) {
     std::string localError;
     std::string& error = errorOut ? *errorOut : localError;
     if (!opened_ || !impl_) {
         error = "DSCope device is not open";
         return nullptr;
     }
-    return impl_->acquire(error);
+    return impl_->acquire(request, error);
 }
 
 } // namespace sv

@@ -2,25 +2,36 @@
 
 新一代示波器波形显示 UI：基于 **SDL3** 的显卡加速渲染，抛弃传统旋钮面板思维，直接用鼠标在波形画布上缩放、平移、选中并拖拽通道。**只显示真实 DSCope U2P20 采集数据，不包含模拟信号源。**
 
-当前版本：**v0.3.0**（DSCope U2P20 真实硬件采集 + 波形展示 UI）。
+当前版本：**v0.4.0**（触发、AC/DC 耦合、FFT、数学通道、硬件时间/电压自动量程）。
 
 ![SmoothView 真实硬件采集](docs/images/smoothview-dscope.png)
 
-> 上图来自本机 DSCope U2P20：CH0 接示波器自带 1 kHz 方波校准端，CH1 悬空；1 MSa/s、8192 点/通道、1 V/div、自动垂直适配。界面实时测量为 Vpp ≈ 2.94 V、频率 1.00 kHz、均值 ≈ +1.48 V，状态栏显示后台实时采集（约 60 FPS）。
+> 上图来自本机 DSCope U2P20：CH0 接示波器自带 1 kHz 方波校准端，CH1 悬空；默认 25 MSa/s、262144 点/通道（10.49 ms 窗口）、1 V/div、自动垂直适配。界面实时测量为 Vpp ≈ 3.02 V、频率 1.00 kHz、均值 ≈ +1.41 V，状态栏显示后台实时采集（约 62 FPS）。
 
 ## 已实现功能
 
 - **只采真实硬件**：默认且唯一的数据源是 DSCope U2P20（`2a0e:0027`）USB 示波器；没有 Demo 信号、没有模拟数据回退。设备打开失败或首帧采集失败时打印原因并退出，不显示伪造波形。
 - **SDL3 GPU 加速渲染**：优先创建 SDL3 的 `gpu` renderer，失败时回退到平台 GPU 后端（OpenGL / Vulkan / D3D11 / D3D12 / Metal）；不会静默使用软件渲染器。Windows、Linux、macOS 共用同一套 SDL3 代码，不依赖 Direct2D。
-- **扁平矢量界面**：侧栏分区使用整行高亮与细分割线，不堆叠卡片；抗锯齿折线、网格、刻度、悬停十字线、读数浮层与偏置气泡。
-- **波形渲染**：按像素列自适应抽取——平滑信号绘制列均值曲线，剧烈跳变/高频混叠处自动切换为 min/max 包络。
-- **真实 DSCope 采集**：
+- **扁平矢量界面**：侧栏分区使用整行高亮与细分割线，不堆叠卡片；按钮/选择芯片统一为实心色块（无彩色描边 + 半透明填充），悬停只改变实心块明度；抗锯齿折线、网格、刻度、悬停十字线、读数浮层与偏置气泡。
+- **高分辨率真实 DSCope 采集**：
   - 打开设备、校验固件（major=2）与 HDL（`0x0E`）；`FPGA_DONE=0` 时从 `--bitstream` 加载厂商位流；
-  - 只读 EEPROM 前端校准表（`preoff/vpos_trans/vgain`），读取失败回退默认表；不写 EEPROM/固件；
+  - 只读 EEPROM 前端校准表（8 个档位的 `preoff`、`vpos_trans`、`vgain`），读取失败回退默认表；不写 EEPROM/固件；
+  - 每次采集可独立配置**采样率**（10 kHz–100 MHz）、**每通道深度**（最高约 1 Mpts/通道，双通道共享 2 Mpts）、**逐通道 V/div**（10/20/50/100/200/500/1000/2000 mV/div）与**逐通道硬件 offset 代码**（10–245，128 为零点中心）；
   - 双通道 DSO 配置、ARM、512 字节触发位置包与数据包读取、状态块解析；
   - 按 `(hw_offset - raw) * vdiv * 10 / (ref_max-ref_min) / 1000` 换算 CH0/CH1 电压；
-  - 采集在**后台线程**执行（单次约 320 ms、不阻塞 UI），`Run` 约每 700 ms 请求一帧，`Single` 采一帧后停止；拖拽期间到达的结果等手势结束后再应用，避免波形跳变；
+  - 采集在**后台线程**执行（默认 25 MSa/s × 262144 点约 200–320 ms、不阻塞 UI），`Run` 约每 700 ms 请求一帧，`Single` 采一帧后停止；拖拽期间到达的结果等手势结束后再应用，避免波形跳变；
   - 采集失败保留最后一帧，顶部显示 `HW ERROR`，状态栏显示错误文本并停止自动采集，可按 `Run`/`Single` 重试。
+- **时间/电压自动量程（AUTO / 键 `A`）**：
+  - 时间：根据当前信号频率选择约 8 个周期的记录窗口，在该窗口内选最高可用采样率（受 512 Ki 点响应预算限制），例如 1 kHz 方波自动设为 50 MSa/s、400 kpts、8 ms；
+  - 电压：为每个使能硬件通道选最灵敏且不削顶的 V/div（保留约 1 格余量），并计算硬件 offset 将信号中点移到 ADC 量程中央，真正利用 8 位 ADC 的动态范围而不是只放大绘制折线；
+  - 新采集完成后自动适配 X/Y 视图；过期的在途采集不会覆盖新的时基设置。
+- **硬件触发**：
+  - 侧栏 `TRIGGER` 面板：源 `AUTO / CH0 / CH1 / C0&C1 / C0|C1`、边沿 `RISE / FALL`、触发电平 `- / +`（0.1 V 步进）、HOLDOFF（100 µs 步进）与 NOISE 余量；
+  - 画布上虚线触发电平可直接上下拖动，顶部三角标记可左右拖动触发位置（1–99%）；释放后自动重采；
+  - 触发源、斜率、电平、位置、余量、holdoff 均下发到 DSCope 硬件；实机已验证 AUTO、CH0 上升/下降沿以及 10%–90% 触发位置对齐。
+- **AC/DC 耦合**：每个通道行右下角 `DC / AC` 实心芯片，可逐通道切换并立即重采；AC 命令清除耦合位 bit 8。实机 CH0 方波 AC 耦合后均值由约 +1.45 V 降到约 +0.05 V。
+- **FFT 频谱**：`FFT / TIME` 按钮或键 `F` 切换；对选中通道当前可见时间窗做单边 Hann 窗 radix-2 FFT（最高 262144 点），显示 dBV(RMS)、抛物线插值峰值、中位噪声底；FFT 模式有独立的频率/幅值视图，滚轮缩放频率、`Shift`+滚轮缩放 dB、拖拽平移，`FIT X/Y`、`RESET`、双击复位作用于 FFT 视图；测量面板切换为 `PEAK FREQ / PEAK LEVEL / RESOLUTION / WINDOW`。
+- **通道间数学运算**：`MATH` 行提供 `OFF / A+B / A-B / A*B / A/B`（A=CH0、B=CH1）；结果追加为紫色 `MATH` 通道，显示/隐藏与拖动偏置跨采集保留；除法对近零分母保护并限幅到 ±10 V。
 - **连续坐标轴缩放**：滚轮、Shift+滚轮、Ctrl+滚轮，或把鼠标移到 X/Y 轴刻度区直接滚动；均以鼠标位置为锚点。
 - **直接操作波形**：
   - 在波形上按下并拖动：选中该通道并实时纵向移动（指针变为上下调整样式，显示偏置气泡）。
@@ -28,9 +39,9 @@
   - 双击空白画布 / `R`：复位视图。
   - 悬停任意通道：显示十字线、各通道在该采样点的读数浮层与标记点。
 - **概览导航条**：显示全捕获波形；拖动高亮窗口平移时间窗，拖动左右方形手柄调整 X 轴范围。
-- **通道控制**：点击通道行选中，点击眼睛图标显示/隐藏；通道命名沿用硬件 `CH0` / `CH1`，副标题显示 `DSCope input N · 档位`。
+- **波形渲染**：按像素列自适应抽取——平滑信号绘制列均值曲线，剧烈跳变/高频混叠处切换为 min/max 包络；包络点按与上一点的连续性排序，修复方波上升沿先跳到顶部再折回导致的断口/重影。
 - **实时测量**：对选中通道当前可见时间窗计算 Vpp、RMS、频率（带迟滞的上升沿平均周期）、均值；显示偏置变化不会污染信号测量值。
-- **传输控制**：`Pause / Run`、`Single`、`FIT X`、`FIT Y`、`RESET`，以及键盘快捷键。
+- **传输控制**：`Pause / Run`、`Single`、`AUTO`、`FFT/TIME`、`FIT X`、`FIT Y`、`RESET`，以及键盘快捷键。
 - **窗口与 HiDPI**：可调整窗口大小；文本纹理按设备像素比生成以保持清晰。
 
 ## 交互速查
@@ -45,18 +56,24 @@
 | 在空白画布上左键拖动 | 同时平移时间轴与电压轴 |
 | 在波形轨迹上左键拖动 | 选中该通道并上下移动（拖动过程中持续更新） |
 | 双击画布空白处 / `R` | 复位到默认视图 |
+| 点击 `AUTO` / 按 `A` | 硬件自动量程：采样率、深度、逐通道 V/div 与 offset |
 | 拖动概览条内的高亮窗口 | 平移可见时间窗 |
 | 拖动概览窗口左右边缘 | 调整可见时间窗的起点 / 终点 |
 | 点击通道行 | 选中通道，测量面板随之切换 |
 | 点击通道左侧眼睛图标 | 显示 / 隐藏该通道 |
+| 点击通道行 `DC / AC` | 切换硬件耦合并重采 |
+| 点击 `MATH` 行 `OFF/A+B/A-B/A*B/A/B` | 增加/切换/关闭通道间数学通道 |
+| 点击 `TRIGGER` 源/斜率/电平/HOLDOFF/NOISE 芯片 | 修改触发设置并重采 |
+| 拖动画布上的触发电平虚线 / 顶部位置三角 | 直接调整触发电平 / 触发位置，释放后重采 |
+| 点击 `FFT` / 按 `F` | 切换时间视图与 FFT 频谱视图 |
 | `Space` | 暂停 / 继续后台实时采集 |
 | `S` | 单次采集（重新采集一帧并停止） |
-| `1`–`4` | 选中通道（DSCope 为 CH0/CH1 两路） |
+| `1`–`4` | 选中通道（DSCope 为 CH0/CH1，开启 MATH 后为 3 路） |
 | `X` / `Y` / `R` | 适配时间轴 / 适配电压轴 / 复位视图 |
 | `Esc` | 取消通道选中 |
 | `+` / `-` | 以视图中心缩放时间轴 |
 
-> 平移/缩放存在软限位：X 轴允许约 ±50% 捕获时长的越界；Y 轴缩放跨度为 0.02 V–80 V，平移范围约 ±40 V。
+> 平移/缩放存在软限位：X 轴允许约 ±50% 捕获时长的越界；Y 轴缩放跨度为 0.02 V–80 V，平移范围约 ±40 V。手动滚轮缩放只改变视图；若采样点已经不够细，按 `AUTO` 重新选择硬件采样率与深度。
 
 ## 构建
 
@@ -113,10 +130,10 @@ SmoothView [options]
   --paused                  先采集并显示首帧，随后保持暂停
   --source dscope           采集源（仅支持真实 DSCope 硬件；默认即 dscope）
   --bitstream PATH          DSCope FPGA 厂商位流（FPGA_DONE=0 时必需，如 DSCopeU2P20.bin）
-  --rate HZ                 每通道采样率（默认 1000000；10 kHz–100 MHz）
-  --samples N               每通道采样点数（默认 8192；1024 的倍数，最大 4000000）
-  --vdiv MV                 垂直档位 mV/div（10/20/50/100/200/500/1000/2000，默认 1000）
-  --offset N                前端 offset 代码 0–255（默认 128）
+  --rate HZ                 每通道采样率（默认 25000000；10 kHz–100 MHz）
+  --samples N               每通道采样点数（默认 262144；1024 的倍数，最大约 1 Mpts）
+  --vdiv MV                 默认垂直档位 mV/div（10/20/50/100/200/500/1000/2000，默认 1000）
+  --offset N                默认前端 offset 代码 0–255（默认 128）
   --screenshot FILE.bmp     渲染 UI、保存 BMP 截图后退出（离屏/自动化用）
   --frames N                --screenshot 前额外渲染的帧数（默认 2）
   --screenshot-delay-ms N   按正常帧率运行 N ms 后再截图（无头验证实时采集）
@@ -132,8 +149,8 @@ SmoothView [options]
 # FPGA 未配置时提供厂商位流（路径按实际位置修改）
 ./build/SmoothView --bitstream /path/to/DSCopeU2P20.bin
 
-# 先采一帧显示后暂停；调整采样率/深度/档位
-./build/SmoothView --paused --rate 1000000 --samples 8192 --vdiv 1000
+# 先采一帧显示后暂停；显式指定采样率/深度/档位
+./build/SmoothView --paused --rate 25000000 --samples 262144 --vdiv 1000
 
 # 无头实时验证（1.8 秒后截图；docs/images/smoothview-dscope.png 由此生成）
 SDL_VIDEODRIVER=offscreen ./build/SmoothView --allow-software \
@@ -148,7 +165,7 @@ SDL_VIDEODRIVER=offscreen ./build/SmoothView --allow-software \
 - `--paused` 只影响首帧之后是否自动继续采集，不会跳过首帧。
 - 运行中采集失败会保留最后一帧，顶部显示 `HW ERROR`，状态栏显示错误文本并停止自动采集；可按 `Run` / `Single` 重试。
 - 使用 EEPROM 前端表（若读取失败则用默认表）；**自动零点/细增益校准状态机尚未移植**，绝对电压精度仍属实验性质。
-- 当前采集参数默认 1 MSa/s、8192 点/通道（8.192 ms 窗口），足以清晰显示 1 kHz 校准方波；更高采样率/深度尚未系统验证。
+- 默认 25 MSa/s、262144 点/通道（10.49 ms 窗口）在 1 kHz 方波上每个周期约 25000 点，满屏约 243 点/像素；`AUTO` 会进一步按信号周期选择最高可用采样率（例如 1 kHz 方波得到 50 MSa/s、400 kpts、8 ms）。
 
 ### 硬件协议探针（可选）
 
@@ -183,26 +200,32 @@ ctest --test-dir build --output-on-failure
 
 1. **`smoothview_tests`**：核心单元测试（不依赖硬件/SDL）
    - 视口坐标映射、几何辅助
-   - 波形抽取（高密度 min/max、低密度逐点、命中垂直区间）
+   - 波形抽取（高密度 min/max、低密度逐点、命中垂直区间；上升沿包络点连续性）
    - 测量（Vpp、RMS、均值、频率；偏置不影响测量）
+   - 数学通道（加减乘除、近零保护、限幅、OFF）
+   - FFT 频谱（Hann 窗、bin 对齐与非 bin 对齐峰值插值、dBV、分辨率、最短窗口补零）
+   - 触发与耦合命令编码（触发源/斜率/电平码/位置/余量/holdoff、AC/DC、每通道 V/div/offset）
    - DSCope 协议：结构体大小、采样分频、VGA 表、offset 命令编码（`offset_max=255`）、状态块解析（包 ID 校验、截断/错误包拒绝）
 
 2. **`smoothview_ui_tests`**：无头 UI 交互回归，不弹任何窗口
    - 使用 SDL 官方无头测试思路：`dummy` 视频驱动 + 隐藏窗口 + 软件渲染器（测试环境专用）。
    - 在帧边界通过 `SDL_PushEvent` 注入鼠标/滚轮/键盘事件，走与真实运行相同的 `SDL_PollEvent → handleEvent` 路径；修饰键状态由 `KEY_DOWN/KEY_UP` 自行维护，不依赖 `SDL_GetModState()`。
    - 测试专用合成源 `tests/DemoTestSource.*` 与 `FakeExternalSource` **只编译进测试可执行文件**，不进入 `SmoothView` 产品；所有交互都经过真实的外部 `CaptureSource` 注入与后台采集线程路径。
-   - 18 个编号场景（`build/ui_test_artifacts/00…17`）：拖拽通道（拖动中/释放后）、X/Y/双轴缩放锚点、画布平移与复位、概览拖动与边缘缩放、Run/Single 按钮、通道显隐/选中、Esc、FIT Y、悬停命中，以及外部采集源的 Single（16 号）与后台 Run 实时采集（17 号）。
+   - 25 个编号场景（`build/ui_test_artifacts/00…24`）：拖拽通道（拖动中/释放后）、X/Y/双轴缩放锚点、画布平移与复位、概览拖动与边缘缩放、Run/Single 按钮、通道显隐/选中、Esc、FIT Y、悬停命中、外部采集源 Single/Run 后台采集，以及数学通道、耦合与触发控件、触发电平/位置拖拽、触发电平步进按钮、FFT 频谱与频率缩放、硬件 AUTO 量程。
 
 ## DSCope U2P20 实机状态
 
 - 设备：`2a0e:0027`，固件 `2.2`；FPGA 位流 `DSCopeU2P20.bin`，加载后 HDL `0x0E`。
-- 已完成并接入 UI：USB 控制、FPGA 位流按需加载、EEPROM 前端表读取（CH0/CH1 的 `preoff/vpos_trans/vgain`）、双通道 DSO 配置、ARM、512 字节触发位置包、数据包读取、状态块解析、电压换算、后台周期采集与错误处理。
-- 实机现象：
-  - CH0 接自带 1 kHz 方波校准端时，UI 显示约 0–2.94 V 方波，实测 Vpp ≈ 2.94–2.98 V、频率 1.00 kHz、均值约 +1.48 V；
-  - CH1 悬空/接地时在 0 V 附近（约 ±1 LSB 噪声）；
-  - 单次采集耗时约 320 ms（1 MSa/s、8192 点/通道）；后台线程每 700 ms 请求一帧。`--screenshot-delay-ms 1800` 的无头实时运行截图确认 UI 约 62 FPS。
-- 尚未完成：DSView `dso_zero()` 自动零点与 ADC fine-gain 校准状态机、单通道/AC 耦合、硬件触发、高采样率/大深度优化、CSV/捕获文件导入导出、逐通道 V/div。
-- 协议与实测细节见 [`docs/dsview-oscilloscope-protocol.md`](docs/dsview-oscilloscope-protocol.md)（第 4.3、7.1、8、9 节）。
+- 已完成并接入 UI：USB 控制、FPGA 位流按需加载、EEPROM 前端表读取、双通道 DSO 配置、动态采样率/深度、逐通道 V/div/OFFSET、AC/DC 耦合、硬件触发（源/斜率/电平/位置/余量/holdoff）、ARM、触发位置包、数据包读取、状态块解析、电压换算、后台周期采集与错误处理。
+- 实机验证结果（2026-12-24）：
+  - CH0 接自带 1 kHz 方波校准端（约 0–2.94 V）：默认 25 MSa/s × 262144 点显示稳定完整方波；AUTO 选择 50 MSa/s、400384 点、8 ms、CH0 500 mV/div + offset 197，界面 Vpp ≈ 2.96 V、频率 1.00 kHz；
+  - AC 耦合：CH0 方波均值由约 +1.45 V 降到约 +0.05 V，波形约 ±1.49 V 围绕 0 V；
+  - 硬件触发：CH0 上升沿 1.5 V，在 50 MSa/s × 400384 点下触发沿精确落在 50%（误差 0 点）；1 MSa/s 下 10%–90% 触发位置误差约 1 个采样点；下降沿与 AUTO 源正常；
+  - 高采样率/深度：100 MSa/s × 1 Mpts、50 MSa/s × 400 kpts 等组合采集成功，单次约 200–350 ms；UI 实时渲染约 60–62 FPS；
+  - FFT：1 kHz 方波基波峰值 1.00 kHz（+2.6 dBV），可见奇次谐波；默认 25 MSa/s × 262144 点分辨率 95.37 Hz；
+  - 数学通道、MATH 显隐/偏置保留、触发线拖动、电平步进按钮均通过无头 UI 测试。
+- 尚未完成/限制：DSView `dso_zero()` 自动零点与 ADC fine-gain 校准状态机尚未移植（当前依赖 EEPROM 前端表，其他档位/温度下绝对精度仍建议用已知信号复核）；`C0&C1` / `C0|C1` 组合触发和 CH1 触发仅按协议编码下发，未用双路信号实机覆盖；单通道模式、CSV/捕获文件导入导出尚未实现。
+- 协议与实测细节见 [`docs/dsview-oscilloscope-protocol.md`](docs/dsview-oscilloscope-protocol.md)（第 4.3、4.4、7.1、9 节）。
 
 > 参考范围声明：只参考了 `/home/yuan/DSView` 中 DSCope 示波器通信协议和 raw→电压换算的实现，不参考 DSView UI，也不参考 DSLogic 逻辑分析仪部分；仓库不包含任何厂商 `.bin` / `.fw` 二进制文件。
 
@@ -220,12 +243,13 @@ SmoothView/
 │   ├── hardware/DscopeProtocol.hpp       # DSCope 常量/结构/命令与状态块解析
 │   ├── render/RenderBackend.hpp          # 与后端无关的 2D 绘制接口
 │   └── waveform/
-│       ├── CaptureSource.hpp             # 外部采集源接口（DSCope → UI）
+│       ├── CaptureSource.hpp             # 外部采集源接口与采集请求
+│       ├── Analysis.hpp                  # 数学运算与 FFT 频谱
 │       └── Waveform.hpp                  # Capture / Channel / Viewport / 测量与抽取声明
 ├── src/
 │   ├── main.cpp                          # 参数解析、DSCope 打开/首帧采集、窗口/后端创建
 │   ├── app/
-│   │   ├── App.hpp / App.cpp             # 界面状态机、布局、绘制、输入、后台采集线程
+│   │   ├── App.hpp / App.cpp             # 界面状态机、布局、绘制、输入、后台采集线程、自动量程
 │   │   └── Theme.hpp                     # 调色板
 │   ├── hardware/
 │   │   ├── DscopeProtocol.cpp            # 协议解析实现（不依赖 libusb，可单测）
@@ -233,6 +257,7 @@ SmoothView/
 │   ├── render/sdl/
 │   │   └── SdlRenderBackend.hpp / .cpp   # SDL3 渲染后端（几何、抗锯齿线、文字缓存）
 │   └── waveform/
+│       ├── Analysis.cpp                  # 数学运算与 FFT
 │       └── Waveform.cpp                  # 抽取、命中、测量
 ├── tools/
 │   └── dscope_probe.cpp                  # 可选 libusb 协议探针
@@ -247,7 +272,8 @@ SmoothView/
 
 - **逻辑像素渲染**：应用在逻辑像素坐标中布局；SDL 后端通过 `SDL_SetRenderLogicalPresentation` 处理 HiDPI 输出缩放，并按设备像素比缓存文字纹理。
 - **后端抽象**：`RenderBackend` 只暴露矢量图元、裁剪、文字、截图；SDL 后端用 `SDL_RenderGeometry` 实现带羽化边缘的粗线/折线和小圆角矩形。
-- **采集与 UI 解耦**：`CaptureSource` 只负责产出完整 `Capture`（CH0/CH1 样本、`sampleRate`、`sourceName`、每通道颜色/名称）；`App` 不包含任何 USB/协议代码。后台线程采集、帧边界应用、拖拽期间延迟应用，保证交互不被 320 ms 的采集阻塞。
+- **采集与 UI 解耦**：`CaptureSource` 只负责按 `CaptureRequest`（采样率、深度、逐通道 V/div/offset、AC/DC、触发设置）产出完整 `Capture`；`App` 不包含任何 USB/协议代码。后台线程快照请求与配置版本，过期结果不会清除暂停状态的重采请求；拖拽期间延迟应用，保证交互不被 320 ms 的采集阻塞。
+- **硬件自动量程**：时间量程按信号周期选择记录窗口与采样率；电压量程按逐通道峰峰值选择 V/div，并通过硬件 offset 将波形中点移到 ADC 中央。手动缩放只改变显示视口，不偷偷重配硬件；按 `AUTO` 才会重新设置硬件。
 - **直接操作优先**：`traceSpanAtX` 按像素列计算垂直范围，因此方波/包络也能准确命中；拖拽改变的是显示偏置，不改变信号测量值。
 - **电压换算与校准分离**：`DscopeSource` 用 EEPROM 前端表配置硬件并按下发档位换算电压；未来接入 `dso_zero` 自动校准只需改采集源，不影响 UI。
 
