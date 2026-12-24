@@ -101,7 +101,7 @@ cmake --build build --config Release
 ```text
 SmoothView [options]
   --width N                 初始窗口宽度（默认 1500）
-  --height N                初始窗口高度（默认 940，最小 1120x720）
+  --height N                初始窗口高度（默认 940；窗口最小尺寸 1120x720）
   --allow-software          仅当 GPU 渲染器不可用时才允许回退 SDL software renderer
   --paused                  启动时暂停采集
   --screenshot FILE.bmp     渲染 UI、保存 BMP 截图后退出（离屏/自动化用）
@@ -140,7 +140,7 @@ ctest --test-dir build --output-on-failure
    - 由于 SDL 的注入事件**不会改变** `SDL_GetModState()` 等设备轮询状态，应用中的 Shift/Ctrl 修饰键改为从 `KEY_DOWN / KEY_UP` 事件自行维护，保证可测试性。
    - 每个场景保存截图到 `build/ui_test_artifacts/*.bmp`，并对 `App::debugState()` 的数值做断言。
 
-   当前覆盖场景（17 个场景 + 基线辅助）：
+   当前覆盖 16 个编号场景（`build/ui_test_artifacts/00…15`，其中 15 号是悬停）：
    - 初始视图/尺寸/选中状态
    - 直接拖拽 CH4 波形（拖动中与释放后，偏置变化量符合像素换算）
    - 滚轮缩放 X、Shift+滚轮缩放 Y、Ctrl+滚轮同时缩放，锚点保持
@@ -174,9 +174,12 @@ ctest --test-dir build --output-on-failure
 
 硬件现状：
 
-- 本机已识别 **DSCope U2P20 (`2a0e:0027`)**，固件版本 `2.2`，当前 `HW_STATUS=0xB0`（FPGA 位流尚未加载）。
-- v0.1.0 的界面运行在内置 Demo 信号源上；硬件采集后端（FPGA 位流加载、DSL ARM、USB 批量传输、状态块解析、校准）作为下一阶段工作，协议细节和待验证项已记录在协议笔记中。
-- 仓库不包含任何厂商 `.bin` / `.fw` 二进制文件。
+- 本机已识别 **DSCope U2P20 (`2a0e:0027`)**，固件版本 `2.2`。
+- 已通过独立协议探针实机验证：FPGA 位流加载成功（`HW_STATUS 0xB0 → 0xC9`，HDL `0x0E`）、DSL ARM 成功、512 字节触发位置包与数据包读取成功、状态块解析成功。
+- 把一路通道接到示波器自带方波校准端后，**CH0** 采集到约 **2 kHz、占空比约 50%、约 2.9 Vpp** 的稳定方波（1 MSa/s、65536 点、1 V/div、未加载 EEPROM 校准的试验配置）。CH1 为常数，说明校准信号接在 CH0。
+- v0.1.0 的界面运行在内置 Demo 信号源上；硬件采集尚未接入 UI。原因是当前未校准配置下 raw 零点与状态块 `hw_offset` 的映射还未对齐（详见协议笔记第 7.1 节），需要接入 EEPROM 校准/零点校准后再把硬件波形显示为可信的电压值。
+- 仓库不包含任何厂商 `.bin` / `.fw` 二进制文件；实机测试时位流文件取自本机参考工程目录，不随仓库分发。
+- 详细实测记录见 [`docs/dsview-oscilloscope-protocol.md`](docs/dsview-oscilloscope-protocol.md) 第 7.1 节。
 
 ## 目录结构
 
@@ -217,7 +220,7 @@ SmoothView/
 
 ## 已知限制与后续方向
 
-- 真实 DSCope U2P20 采集尚未接入 UI（协议已整理，下一阶段实现并实机验证）。
+- 真实 DSCope U2P20 的 USB 采集链路已通过独立探针打通（FPGA 配置、ARM、采集、状态块、找到 CH0 上的 2 kHz 方波校准信号），但尚未接入 UI；下一步接入 EEPROM 校准/零点校准后把硬件采集源接到波形界面。
 - 仅支持 Demo 数据；CSV / 原生捕获文件导入导出未实现。
 - 触发系统、探头倍率、逐通道独立 V/div、校准、通道标签编辑、注释/光标测量尚未实现。
 - 当前测量只针对选中通道的可见窗口；频率估算对纯噪声/强瞬态信号可能给出无意义值（后续加入置信度与测量有效性判断）。

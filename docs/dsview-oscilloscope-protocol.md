@@ -133,9 +133,11 @@ struct ctl_wr_cmd {
 
 ### 2.3 HDL 版本读取
 
-`dsl_hdl_version()` 从 `DSL_CTL_I2C_STATUS`（dest 15）读取 6 字节（`HDL_VERSION_ADDR + 1`，`HDL_VERSION_ADDR = 0x05`），**第 6 个字节 `rdata[5]` 是 FPGA HDL 版本**。参考代码要求其等于 `0x0E`。
+`command.h` 中 `HDL_VERSION_ADDR = 0x04`。`dsl_hdl_version()` 从 `DSL_CTL_I2C_STATUS`（dest 15）读取 `HDL_VERSION_ADDR + 1 = 5` 字节，**`rdata[4]` 是 FPGA HDL 版本**。参考代码要求其等于 `0x0E`。
 
-> 注意：直接读 `dest=4` 不会得到 HDL 版本，本机实测会返回 `LIBUSB_ERROR_PIPE`。
+本机加载 FPGA 位流后实测返回 `00 00 00 00 0E`，即 HDL 版本 `0x0E`。
+
+> 注意：`dest=4` 是 `DSL_CTL_SYS`，不是 HDL 版本寄存器；直接读它没有意义。
 
 ## 3. FPGA 位流配置流程
 
@@ -339,23 +341,32 @@ U2P20 双通道 1 Mpts 的典型值：
 
 ### 6.2 状态/测量块（`get_measure()`）
 
-状态块按 16 位字（2 字节）为索引 `word`，参考代码中 `offset` 是字节偏移的一半，即 `buf16[offset + n]`。设 `B = 状态块起始字节偏移`：
+状态块按 16 位字（2 字节）为索引，参考代码中 `offset` 是状态块起始处的 16 位字索引（对 U2P20 双通道 `offset = actual_samples`，字节偏移 `B = 2 * offset = 2 * actual_samples`）。注意参考代码的指针写法：
 
-| 字偏移 | 字节偏移（相对 B） | 字段 | 解析 |
-|---|---|---|---|
-| 0 | 0 | `pkt_id` | `uint16`，有效值 `0xA500`（`DSO_PKTID`） |
-| 1 | 2 | `vlen` / `stream_mode` / `measure_valid` | `uint32`：bits 0–27 = `vlen`；bit30 = `measure_valid`；bit31 = `stream_mode` |
-| 2 | 4 | `sample_divider` / flags | `uint32`：bits 0–23 = `sample_divider`；bit30 = `trig_flag`；bit31 = `sample_divider_tog` |
-| 3 | 6 | 触发通道/偏移 | `buf[B+11]` 的 bits 3–5 = `trig_ch`，bits 0–2 = `trig_offset` |
-| 33 | 66 | `ch0_max`, `ch0_min` | 各 1 字节 |
-| 34/36/38/40 | 68/72/76/80 | `ch0_cyc_cnt/tlen/plen/llen` | 各 `uint32` |
-| 42 | 84 | `ch0_level_valid/plevel` | `uint32` 的 bit15 / bit14 |
-| 43 | 86 | `ch0_high_level`, `ch0_low_level` | 各 1 字节 |
-| 44/46 | 88/92 | `ch0_cyc_rlen/flen` | 各 `uint32` |
-| 48 | 96 | `ch0_acc_square` | `uint64` 低 48 位 |
-| 52/54/56/58 | 104/108/112/116 | `ch0_acc_mean` 及 `p1/p2/p3` | 各 `uint32` |
-| 65..90 | 130.. | 通道 1 同结构字段 | 1 字节 `max/min`、周期相关字段、`acc_square`、`acc_mean` 等 |
-| 51 + 32·ch | 102 + 64·ch | `probe->hw_offset` | 1 字节：`buf[B + 102 + 64*ch]` |
+- `*((uint16_t *)buf + offset)` → 字节偏移 `B + 0`
+- `*((uint32_t *)buf + offset/2 + N/2)` → 字节偏移 `B + 2*N`
+- `*((uint64_t *)buf + offset/4 + N/4)` → 字节偏移 `B + 2*N`
+
+设 `B = 2 * actual_samples`（U2P20 双通道 1 Mpts 时为 2,000,988）。实测状态块开头为 `00 a5 5a 00 00 00 01 c0 64 00 00 80 ...`，对应 `pkt_id=0xA500`、`vlen=65536`、`sample_divider=100`。
+
+| 字节偏移（相对 B） | 字段 | 解析 |
+|---|---|---|
+| 0 | `pkt_id` | `uint16`，有效值 `0xA500`（`DSO_PKTID`） |
+| 2 | 未知/保留 | 实测为 `0x005A`；参考代码未使用 |
+| 4 | `vlen` / `stream_mode` / `measure_valid` | `uint32`：bits 0–27 = `vlen`；bit30 = `measure_valid`；bit31 = `stream_mode` |
+| 8 | `sample_divider` / flags | `uint32`：bits 0–23 = `sample_divider`；bit30 = `trig_flag`；bit31 = `sample_divider_tog` |
+| 11 | 触发通道/偏移 | `buf[B+11]` 的 bits 3–5 = `trig_ch`，bits 0–2 = `trig_offset` |
+| 66, 67 | `ch0_max`, `ch0_min` | 各 1 字节（实测 `0x85, 0x83`） |
+| 68, 72, 76, 80 | `ch0_cyc_cnt/tlen/plen/llen` | 各 `uint32` |
+| 84 | `ch0_level_valid/plevel` | `uint32` 的 bit15 / bit14 |
+| 86, 87 | `ch0_high_level`, `ch0_low_level` | 各 1 字节 |
+| 88, 92 | `ch0_cyc_rlen/flen` | 各 `uint32` |
+| 96 | `ch0_acc_square` | `uint64` 低 48 位（实测 ≈ 均值² × 样本数） |
+| 102 | `ch0_hw_offset` | 1 字节（参考公式 `(51 + 32*ch)*2` 相对 `B`；见下文实测说明） |
+| 104, 108, 112, 116 | `ch0_acc_mean` 及 `p1/p2/p3` | 各 `uint32` |
+| 130.. | 通道 1 同结构字段 | 通道 1 的测量字段相对通道 0 整体偏移 **+64 字节**（如 `ch1_max` 在 `B+130`，`ch1_acc_mean` 在 `B+168`，`ch1_hw_offset` 在 `B+166`）；通道 1 子块开头在 `B+128`（实测 `02 a5 89 86 ...`） |
+
+> 参考代码中 `51 + 32*ch` 是 16 位字下标：`buf + offset*2 + (51 + 32*ch)*2`，化简后为 `B + 102 + 64*ch`。
 
 状态块有效条件（非 instant）：
 
@@ -411,6 +422,19 @@ vlen != 0
   ```
 
   满量程 235 个 code 对应 10 格 × 1 V/div = 10 V 峰峰；零点 `raw == hw_offset` 对应 0 V。该换算假设前端增益/偏置已按固件默认校准；没有加载 EEPROM 校准或做 zero 校准时，绝对精度和零点可能偏差，需要用已知信号验证。
+
+### 7.1 实机采集验证记录（U2P20，2026-12-24）
+
+在加载 `DSCopeU2P20.bin` 后，使用参考流程执行了一次 1 MSa/s、双通道、65536 点、1 V/div 的采集（`DSL_setting.mode = 0x0010`、`div_l=100`、`ch_en_l=0x3`、`trigger_en=0`）：
+
+- FPGA 配置成功，`HW_STATUS` 从 `0xB0` 变为 `0xC9`（`GPIF_DONE/FPGA_DONE/LED_GREEN` 置位），HDL 版本读回 `0x0E`。
+- `BULK_WR` 的 3 字节参数使用 `sizeof(DSL_setting)/2 = 186` 时，ARM 成功，`bulk OUT` 实际传输 372 字节；说明 `DSL_setting` 大小为 **372 字节**。至于该参数量纲是“16 位字数”还是“字节数”，仍建议在更多固件上复核。
+- 数据包长度 131,584 字节 = 512 字节对齐后的 `65536*2 + 512`；`pkt_id=0xA500`、`vlen=65536`、`sample_divider=100`、`trig_offset=0`，与第 6 节公式一致。
+- 把一路通道接到示波器自带方波校准端，CH0 数据出现稳定方波：**高、低电平约 63 与 132（8 位 raw）**，周期约 500 个采样点（1 MSa/s 下为 **2 kHz**，占空比约 50%），峰峰值约 69 个 raw code，按 1 V/div 换算约 **2.94 Vpp**。CH1 为常数（约 136），说明校准信号接在 **CH0**。
+- 改变 OFFSET 命令中的 `offset`（默认表 `vpos_trans=930`、`preoff=60`）时，CH0 方波整体平移，约每 1 个 offset 单位移动 0.25 个 raw code；状态块 `hw_offset` 字节实测等于 `offset & 0xff`。在当前未加载 EEPROM 校准、未做 zero 校准的配置下，raw 零点与 `hw_offset` 字段并不能直接对应（例如 offset=512 时实测方波 raw 63/132、`hw_offset=0`），因此 **DSView 的 `(hw_offset - raw)` 公式不能直接用于未经校准的默认配置**。
+- 已读取到有效 EEPROM 校准数据（未写入）：例如 CH0 `preoff[]={71,57,50,47,72,55,50,46}`（对应 10/20/50/100/200/500/1000/2000 mV/div）、`vpos_trans=920`、`vgain[1000mV]=0x06CA<<8`；CH1 `preoff[]={63,48,39,35,65,46,39,36}`、`vpos_trans=915`、`vgain[1000mV]=0x0647<<8`。后续应使用这些校准值并实现 zero 校准/零点映射，而不是长期依赖默认表。
+
+这表明 USB 控制、FPGA 配置、DSL ARM、Bulk 传输和状态块解析链路均已打通；剩余关键问题是**未校准配置下 raw 零点/hw_offset 的映射**，以及更高采样率与单通道模式。
 
 - `get_measure()` 中的 `acc_mean`、`acc_square` 等是 FPGA 累加统计，需除以有效样本数后按相同 scale 换算；具体 bit 精度和溢出行为待实机确认。
 

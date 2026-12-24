@@ -197,7 +197,6 @@ private:
     int hoveredChannel_ = -1;
     Measurements selectedMeasurements_;
     bool statsDirty_ = true;
-    bool captureMeasurements_ = true; // true when metrics reflect current capture/view
 
     bool running_ = true;
     bool shiftDown_ = false;

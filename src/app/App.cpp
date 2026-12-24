@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <limits>
 #include <string>
 #include <utility>
@@ -16,7 +15,6 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
-constexpr double kTimeDecimals = 3.0;
 
 struct AxisTicks {
     double majorStep = 1.0;
@@ -1430,10 +1428,10 @@ void App::drawTextButton(const Rect& rect, std::string_view label, Action action
 
 void App::drawChip(const Rect& rect, std::string_view label, Color dotColor, Color textColor,
                    Color background, Color borderColor) {
-    backend_.fillRoundedRect(rect, rect.h * 0.5f, background);
-    backend_.strokeRoundedRect(rect, rect.h * 0.5f, borderColor, 1.0f);
-    backend_.fillCircle({rect.x + 14.0f, rect.centerY()}, 3.2f, dotColor);
-    drawText(label, rect.x + 24.0f, rect.centerY() + 0.5f,
+    backend_.fillRoundedRect(rect, 3.5f, background);
+    backend_.strokeRoundedRect(rect, 3.5f, borderColor, 1.0f);
+    backend_.fillRect({rect.x + 12.0f, rect.centerY() - 1.0f, 8.0f, 2.0f}, dotColor);
+    drawText(label, rect.x + 26.0f, rect.centerY() + 0.5f,
              sans(10.6f, textColor, FontWeight::Medium, HAlign::Left, VAlign::Middle));
 }
 
@@ -1967,24 +1965,6 @@ void App::activateTarget(const HitTarget& target) {
 }
 
 void App::handleEvent(const SDL_Event& event) {
-    static const bool traceInput = std::getenv("SMOOTHVIEW_TRACE_INPUT") != nullptr;
-    if (traceInput) {
-        if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
-            std::fprintf(stderr, "[input] button type=%u button=%u down=%d x=%.1f y=%.1f\n",
-                         static_cast<unsigned>(event.type), static_cast<unsigned>(event.button.button),
-                         event.button.down ? 1 : 0, event.button.x, event.button.y);
-        } else if (event.type == SDL_EVENT_MOUSE_WHEEL) {
-            std::fprintf(stderr, "[input] wheel x=%.2f y=%.2f mx=%.1f my=%.1f\n", event.wheel.x,
-                         event.wheel.y, event.wheel.mouse_x, event.wheel.mouse_y);
-        } else if (event.type == SDL_EVENT_KEY_DOWN) {
-            std::fprintf(stderr, "[input] key key=0x%x repeat=%d\n", static_cast<unsigned>(event.key.key),
-                         event.key.repeat ? 1 : 0);
-        } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
-            std::fprintf(stderr, "[input] motion x=%.1f y=%.1f state=0x%x\n", event.motion.x,
-                         event.motion.y, static_cast<unsigned>(event.motion.state));
-        }
-        std::fflush(stderr);
-    }
     switch (event.type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
