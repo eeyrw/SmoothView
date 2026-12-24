@@ -12,12 +12,13 @@
 #include "app/App.hpp"
 #include "render/sdl/SdlRenderBackend.hpp"
 #ifdef SMOOTHVIEW_HAVE_LIBUSB
+#include "smoothview/hardware/DscopeProtocol.hpp"
 #include "hardware/DscopeSource.hpp"
 #endif
 
 namespace {
 
-constexpr const char* kVersion = "0.5.3";
+constexpr const char* kVersion = "0.5.4";
 
 struct CommandLine {
     int width = 1500;
@@ -48,7 +49,7 @@ void printUsage() {
         "  --paused                  Capture and show the first frame, then stay paused\n"
         "  --source dscope           Capture source (only real DSCope hardware is supported)\n"
         "  --channels 2|ch0|ch1      Capture mode (default 2; ch0/ch1 = single-channel 2 Mpts)\n"
-        "  --bitstream PATH          Vendor DSCope FPGA bitstream (needed if FPGA is unconfigured)\n"
+        "  --bitstream PATH          Optional FPGA bitstream override (bundled firmware used by default)\n"
         "  --rate HZ                 Sample rate/ch (default 25000000; 100 MHz dual / 200 MHz single)\n"
         "  --samples N               Samples/ch (default 262144; max 1 Mpts dual / 2 Mpts single)\n"
         "  --vdiv MV                 DSCope vertical scale in mV/div (default 1000)\n"
@@ -238,7 +239,9 @@ int main(int argc, char** argv) {
     sv::CaptureRequest initialRequest;
 #ifdef SMOOTHVIEW_HAVE_LIBUSB
     sv::DscopeConfig config;
-    config.bitstreamPath = options.bitstreamPath;
+    config.bitstreamPath = options.bitstreamPath.empty()
+                               ? sv::dscope::resolveBitstreamPath("", argc > 0 ? argv[0] : "")
+                               : options.bitstreamPath;
     config.sampleRateHz = options.sampleRateHz;
     config.samplesPerChannel = options.samplesPerChannel;
     config.vdivMv = static_cast<uint16_t>(options.vdivMv);

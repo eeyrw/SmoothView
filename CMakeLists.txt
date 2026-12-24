@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.5.3
+    VERSION 0.5.4
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 
@@ -77,6 +77,10 @@ target_include_directories(smoothview_core
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_compile_features(smoothview_core PUBLIC cxx_std_20)
+target_compile_definitions(smoothview_core PRIVATE
+    SMOOTHVIEW_BUNDLED_BITSTREAM="${CMAKE_CURRENT_SOURCE_DIR}/firmware/DSCopeU2P20.bin")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/firmware/DSCopeU2P20.bin"
+               "${CMAKE_BINARY_DIR}/firmware/DSCopeU2P20.bin" COPYONLY)
 if(SMOOTHVIEW_FFTW3_FOUND)
     target_compile_definitions(smoothview_core PRIVATE SMOOTHVIEW_HAVE_FFTW3=1)
     target_link_libraries(smoothview_core PUBLIC PkgConfig::FFTW3F)
@@ -127,6 +131,8 @@ endif()
 
 include(GNUInstallDirs)
 install(TARGETS SmoothView RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES firmware/DSCopeU2P20.bin
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/smoothview/firmware")
 
 if(SMOOTHVIEW_BUILD_HARDWARE_PROBE AND SMOOTHVIEW_LIBUSB_FOUND)
     message(STATUS "SmoothView: building optional dscope_probe (libusb ${LIBUSB_VERSION})")

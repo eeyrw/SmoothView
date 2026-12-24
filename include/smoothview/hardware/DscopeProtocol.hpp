@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace sv::dscope {
 
@@ -225,6 +226,13 @@ uint64_t makeTriggerPositionCommand(uint32_t triggerHpos);
 uint64_t makeTriggerMarginCommand(uint8_t margin);
 uint64_t makeTriggerHoldoffCommand(uint64_t holdoff);
 uint32_t computeTriggerHpos(int positionPercent, int channels, uint64_t limitSamples);
+
+/// Locates the DSCope U2P20 FPGA bitstream. `explicitPath` has priority;
+/// otherwise SMOOTHVIEW_BITSTREAM, bundled firmware next to the executable /
+/// install prefix / current directory and finally the build-tree fallback are
+/// searched. `executablePath` is usually argv[0] (optional).
+std::string resolveBitstreamPath(const std::string& explicitPath = {},
+                                 const std::string& executablePath = {});
 
 /// Byte offset of the metadata block inside a DSO bulk-IN buffer.
 size_t metadataByteOffset(uint64_t actualSamples, int enabledChannels);

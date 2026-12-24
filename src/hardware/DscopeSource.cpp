@@ -231,10 +231,16 @@ struct DscopeSource::Impl {
     }
 
     bool programFpga(std::string& error) {
-        const std::string& path = config.bitstreamPath;
+        const std::string path = resolveBitstreamPath(config.bitstreamPath);
         std::error_code ec;
         if (path.empty() || !std::filesystem::exists(path, ec)) {
-            error = "FPGA is not configured and no valid --bitstream was provided";
+            if (!config.bitstreamPath.empty()) {
+                error = "FPGA is not configured and bitstream not found: " + config.bitstreamPath;
+            } else {
+                error = "FPGA is not configured and no bundled DSCopeU2P20.bin was found "
+                        "(pass --bitstream PATH or keep firmware/DSCopeU2P20.bin next to "
+                        "the executable)";
+            }
             return false;
         }
         std::ifstream file(path, std::ios::binary | std::ios::ate);

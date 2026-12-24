@@ -2,7 +2,7 @@
 
 新一代示波器波形显示 UI：基于 **SDL3** 的显卡加速渲染，抛弃传统旋钮面板思维，直接用鼠标在波形画布上缩放、平移、选中并拖拽通道。**只显示真实 DSCope U2P20 采集数据，不包含模拟信号源。**
 
-当前版本：**v0.5.3**（单通道 2 Mpts/200 MSa/s、更高刷新率采集、FFTW3 加速 FFT、频谱显示增强、更大字号 UI）。
+当前版本：**v0.5.4**（单通道 2 Mpts/200 MSa/s、更高刷新率采集、FFTW3 加速 FFT、频谱显示增强、更大字号 UI）。
 
 ![SmoothView 真实硬件采集](docs/images/smoothview-dscope.png)
 
@@ -14,7 +14,7 @@
 - **SDL3 GPU 加速渲染**：优先创建 SDL3 的 `gpu` renderer，失败时回退到平台 GPU 后端（OpenGL / Vulkan / D3D11 / D3D12 / Metal）；不会静默使用软件渲染器。Windows、Linux、macOS 共用同一套 SDL3 代码，不依赖 Direct2D。
 - **扁平矢量界面**：侧栏分区使用整行高亮与细分割线，不堆叠卡片；按钮/选择芯片统一为实心色块（无彩色描边 + 半透明填充），悬停只改变实心块明度；抗锯齿折线、网格、刻度、悬停十字线、读数浮层与偏置气泡。
 - **高分辨率真实 DSCope 采集**：
-  - 打开设备、校验固件（major=2）与 HDL（`0x0E`）；`FPGA_DONE=0` 时从 `--bitstream` 加载厂商位流；
+  - 打开设备、校验固件（major=2）与 HDL（`0x0E`）；`FPGA_DONE=0` 时自动加载仓库自带的 `firmware/DSCopeU2P20.bin`（也支持 `--bitstream PATH` 覆盖），重新插拔后无需手工指定位流；
   - 只读 EEPROM 前端校准表（8 个档位的 `preoff`、`vpos_trans`、`vgain`），读取失败回退默认表；不写 EEPROM/固件；
   - 每次采集可独立配置**采样率**（双通道最高 100 MHz、单通道最高 200 MHz）、**记录深度**（双通道最高 1 Mpts/通道，单通道最高 2 Mpts）、**逐通道 V/div**（10/20/50/100/200/500/1000/2000 mV/div）与**逐通道硬件 offset 代码**（10–245，128 为零点中心）；
   - 双通道 DSO 配置、ARM、512 字节触发位置包与数据包读取、状态块解析；
@@ -147,7 +147,7 @@ SmoothView [options]
   --paused                  先采集并显示首帧，随后保持暂停
   --source dscope           采集源（仅支持真实 DSCope 硬件；默认即 dscope）
   --channels 2|ch0|ch1      采集模式（默认 2；ch0/ch1 为单通道 2 Mpts 模式）
-  --bitstream PATH          DSCope FPGA 厂商位流（FPGA_DONE=0 时必需，如 DSCopeU2P20.bin）
+  --bitstream PATH          可选：覆盖内置的 firmware/DSCopeU2P20.bin FPGA 位流
   --rate HZ                 每通道采样率（默认 25000000；10 kHz–100 MHz，单通道最高 200 MHz）
   --samples N               每通道采样点数（默认 262144；1024 的倍数，最大 2 Mpts）
   --vdiv MV                 默认垂直档位 mV/div（10/20/50/100/200/500/1000/2000，默认 1000）
@@ -164,7 +164,7 @@ SmoothView [options]
 # 直接启动真实硬件采集（FPGA 位流已配置时）
 ./build/SmoothView
 
-# FPGA 未配置时提供厂商位流（路径按实际位置修改）
+# 默认会自动使用仓库内 firmware/DSCopeU2P20.bin；仅在需要覆盖位流时传 --bitstream
 ./build/SmoothView --bitstream /path/to/DSCopeU2P20.bin
 
 # 先采一帧显示后暂停；显式指定采样率/深度/档位
@@ -183,6 +183,7 @@ SDL_VIDEODRIVER=offscreen ./build/SmoothView --allow-software \
 硬件运行说明：
 
 - 启动时在创建窗口前完成设备打开与首帧采集；失败时打印原因并直接退出，绝不回退到模拟信号。
+- 重新插拔设备后 FPGA 位流会丢失，`SmoothView` 会自动加载内置的 `firmware/DSCopeU2P20.bin`（搜索顺序：`--bitstream` 参数、`SMOOTHVIEW_BITSTREAM` 环境变量、可执行文件/安装前缀旁、当前目录、构建期仓库路径）；支持 `cmake --install` 将位流安装到 `share/smoothview/firmware/`。
 - `--paused` 只影响首帧之后是否自动继续采集，不会跳过首帧。
 - 运行中采集失败会保留最后一帧，顶部显示 `HW ERROR`，状态栏显示错误文本并停止自动采集；可按 `Run` / `Single` 重试。
 - 使用 EEPROM 前端表（若读取失败则用默认表）；**自动零点/细增益校准状态机尚未移植**，绝对电压精度仍属实验性质。
@@ -194,8 +195,7 @@ SDL_VIDEODRIVER=offscreen ./build/SmoothView --allow-software \
 
 ```bash
 ./build/dscope_probe --rate 1000000 --samples 65536 --vdiv 1000 --offset 128
-./build/dscope_probe --bitstream /path/to/DSCopeU2P20.bin \
-    --rate 1000000 --samples 65536 --vdiv 1000 --offset 128 --csv capture.csv
+./build/dscope_probe --rate 1000000 --samples 65536 --vdiv 1000 --offset 128 --csv capture.csv
 ```
 
 探针流程：读取固件/状态/HDL → 必要时加载 FPGA 位流 → 配置双通道 DSO → ARM → 读取触发头/数据包 → 解析状态块 → 打印 raw min/max/mean/rms、边沿间隔与方波频率估计；不写 EEPROM/NVM 或固件。
@@ -250,7 +250,7 @@ ctest --test-dir build --output-on-failure
 - 尚未完成/限制：DSView `dso_zero()` 自动零点与 ADC fine-gain 校准状态机尚未移植（当前依赖 EEPROM 前端表与 comb LUT；单通道高采样率下边沿过冲校准仍属实验性质）；`C0&C1` / `C0|C1` 组合触发和 CH1 触发仅按协议编码下发，未用双路信号实机覆盖；CSV/捕获文件导入导出尚未实现。
 - 协议与实测细节见 [`docs/dsview-oscilloscope-protocol.md`](docs/dsview-oscilloscope-protocol.md)（第 4.3、4.4、7.1、9 节）。
 
-> 参考范围声明：只参考了 `/home/yuan/DSView` 中 DSCope 示波器通信协议和 raw→电压换算的实现，不参考 DSView UI，也不参考 DSLogic 逻辑分析仪部分；仓库不包含任何厂商 `.bin` / `.fw` 二进制文件。
+> 参考范围声明：只参考了 `/home/yuan/DSView` 中 DSCope 示波器通信协议和 raw→电压换算的实现，不参考 DSView UI，也不参考 DSLogic 逻辑分析仪部分；仓库仅内置运行 DSCope U2P20 所需的 FPGA 位流 `firmware/DSCopeU2P20.bin`（来源与校验和见 `firmware/README.md`），不包含 USB 固件 `.fw`。
 
 ## 目录结构
 
@@ -261,6 +261,9 @@ SmoothView/
 ├── docs/
 │   ├── dsview-oscilloscope-protocol.md   # DSCope 协议与实机记录
 │   └── images/smoothview-dscope.png      # 真实硬件采集截图
+├── firmware/
+│   ├── DSCopeU2P20.bin                   # 内置 FPGA 位流（插拔后自动加载）
+│   └── README.md                         # 位流来源、大小与 SHA-256
 ├── include/smoothview/
 │   ├── core/Types.hpp                    # Color / Vec2 / Rect
 │   ├── hardware/DscopeProtocol.hpp       # DSCope 常量/结构/命令与状态块解析

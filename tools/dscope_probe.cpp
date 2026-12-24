@@ -42,7 +42,7 @@ struct Options {
 void printUsage(const char* argv0) {
     std::printf(
         "Usage: %s [options]\n"
-        "  --bitstream PATH   Vendor DSCopeU2P20.bin (needed when FPGA_DONE=0)\n"
+        "  --bitstream PATH   Optional FPGA bitstream override (bundled firmware used by default)\n"
         "  --rate HZ          Sample rate per channel (default 1000000; 10 kHz..100 MHz)\n"
         "  --samples N        Samples per channel (default 65536; multiple of 1024)\n"
         "  --vdiv MV          Vertical scale in mV/div (10..2000, default 1000)\n"
@@ -483,7 +483,9 @@ int main(int argc, char** argv) {
     }
     std::printf("HW_STATUS before: 0x%02X (FPGA_DONE=%d)\n", status, (status & kHwFpgaDone) ? 1 : 0);
     if (!(status & kHwFpgaDone)) {
-        if (!programFpga(device, options.bitstreamPath, error)) {
+        const std::string bitstreamPath =
+            resolveBitstreamPath(options.bitstreamPath, argc > 0 ? argv[0] : "");
+        if (!programFpga(device, bitstreamPath, error)) {
             std::fprintf(stderr, "error: %s\n", error.c_str());
             return 1;
         }

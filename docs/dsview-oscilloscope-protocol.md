@@ -39,7 +39,7 @@
 
 SmoothView 当前优先适配 **DSCope U2P20 (`0x2A0E:0x0027`)**。其关键参数（`dsl.h` `supported_DSCope[]` 中 `0x0027` 项）：
 
-- 固件文件：`DSCopeU2P20.fw`；FPGA 位流：`DSCopeU2P20.bin`（厂商文件，不随 SmoothView 仓库分发）。
+- 固件文件：`DSCopeU2P20.fw`；FPGA 位流：`DSCopeU2P20.bin`（SmoothView 仓库内置 `firmware/DSCopeU2P20.bin`，插拔后自动按需加载；来源与 SHA-256 见 `firmware/README.md`）。
 - 能力位：`ANALOG | DSO` 模式；特性 `ZERO | BUF | POGOPIN | AUTO_VGAIN`；**无** `HMCAD1511`、`PREOFF`、`USB30`、`SECURITY`。
 - 模拟通道数 2；`hw_depth = 256 MiB`；`dso_depth = 2 Mpts`。
 - 默认 DSO 通道模式：`DSL_DSO200x2`（`num=2`、`vld_num=2`、`unit_bits=8`、`min_samplerate=10 kHz`、`max_samplerate=200 MHz`、`hw_max_samplerate=100 MHz`）。
@@ -159,7 +159,7 @@ struct ctl_wr_cmd {
 
 随后参考代码调用 `dsl_hdl_version()` 校验 `0x0E`，并写 `CTR0_ADDR (0x70)` 清零（`dsl_wr_reg` 走 `DSL_CTL_I2C_REG`，`offset=addr,size=1`）。
 
-> 位流/固件是厂商专有二进制文件，不属于 SmoothView 仓库。后端应允许通过命令行参数或环境变量指定文件路径；找不到文件时应明确报错，而不是跳过 FPGA 配置直接采集。
+> 位流是厂商二进制配置数据；SmoothView 仓库内置运行 U2P20 所需的 `firmware/DSCopeU2P20.bin`，并通过 `resolveBitstreamPath()` 按 `--bitstream`、`SMOOTHVIEW_BITSTREAM`、可执行文件/安装目录 `firmware/` 或 `share/smoothview/firmware/`、当前目录、构建期仓库路径依次查找。找不到文件时明确报错，而不是跳过 FPGA 配置直接采集。USB 固件 `.fw` 不内置。
 
 ## 4. DSO 8 字节配置命令
 
@@ -476,13 +476,13 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.5.3）
+## 9. SmoothView 硬件后端现状（v0.5.4）
 
 已实现并接入 UI 的部分：
 
 1. `src/hardware/DscopeSource.cpp`（仅在找到 libusb-1.0 时编译）实现 `CaptureSource`：
    - 打开 `2a0e:0027`、claim interface 0，读取固件版本（major=2）与 `HW_STATUS`；
-   - `FPGA_DONE=0` 时从 `--bitstream` 加载 `DSCopeU2P20.bin`，校验 HDL `0x0E`；
+   - `FPGA_DONE=0` 时通过 `resolveBitstreamPath()` 查找并加载内置 `firmware/DSCopeU2P20.bin`（`--bitstream PATH` 可覆盖），校验 HDL `0x0E`；重新插拔后无需人工传路径；
    - 只读 EEPROM 缓存两通道全部 8 个档位的 `preoff/vpos_trans/vgain`，失败回退默认表；
    - **每次 `acquire(request)` 动态配置**：逐通道 DC/AC 耦合、V/div 与 offset code（10–245），采样率分频（双通道 10 kHz–100 MHz、单通道最高 200 MHz），记录长度（双通道最多 1 Mpts/通道；单通道最多 2 Mpts），双通道/单通道选择（`channelMask`，正常采集 COMB 始终写 `0x03`，`0x0D/0x0E` 仅用于校准模式），以及触发源/斜率/电平/位置/余量/holdoff；
    - ARM（`DSL_setting` 372 字节）、发送 START、读取 512 字节触发位置包与数据包，解析状态块，按 `(hw_offset - raw) * vdiv * 10 / (ref_max-ref_min) / 1000` 生成两个 `Channel`（CH0/CH1），并在通道副标题中反映实际档位；
@@ -496,7 +496,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
    - **AUTO 硬件量程**：按选中/首个有周期通道估频，选约 8 个周期的记录窗口，并在 1 Mpts/通道记录内存内选择可行的最高采样率（1 kHz 方波 → 100 MSa/s、约 800 kpts）；逐通道选 V/div 并由硬件 offset 将信号中点居中，采集完成后自动适配 X/Y 视图；
    - **缩放自适应采样率（智能时基）**：滚轮/键盘缩放时间轴或拖动概览窗口边缘后，等待 250 ms 手势停稳，再按当前可见时间跨度重算采样率与深度（双通道最高 100 MSa/s/1 Mpts/通道；单通道最高 200 MSa/s、2 Mpts）。放大时采样率只升不降；缩小时保持当前采样率直到记录长度放不进当前模式内存才降低；默认启动仍为 25 MSa/s，不把 100/200 MSa/s 写死为默认。
 3. `main.cpp` CLI：
-   - 唯一采集源为真实硬件：`--source dscope`（默认）；`--channels 2|ch0|ch1`、`--bitstream PATH`、`--rate HZ`（默认 25 MHz；单通道最高 200 MHz）、`--samples N`（默认 262144；双通道最大 1 Mpts、单通道最大 2 Mpts）、`--vdiv MV`、`--offset N`；
+   - 唯一采集源为真实硬件：`--source dscope`（默认）；`--channels 2|ch0|ch1`、可选覆盖 `--bitstream PATH`（默认使用内置 `firmware/DSCopeU2P20.bin`）、`--rate HZ`（默认 25 MHz；单通道最高 200 MHz）、`--samples N`（默认 262144；双通道最大 1 Mpts、单通道最大 2 Mpts）、`--vdiv MV`、`--offset N`；
    - 在创建窗口前打开设备并完成首帧采集；失败时打印原因并直接退出，**不回退模拟信号**。
 4. `tools/dscope_probe.cpp` 保留为独立的协议验证工具（默认表 / 原始值诊断，不依赖 UI）。
 
@@ -520,5 +520,5 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 - 仅通过已公开的参考代码路径与设备交互；不写入固件、不擦除 EEPROM、不执行未知的 NVM 写操作。
 - 打开设备前应确保 DSView 或其他进程没有占用接口。
-- FPGA 位流文件由用户提供时，应校验文件存在且大小合理（U2P20 的官方 `.bin` 文件可在参考工程 `DSView/res/DSCopeU2P20.bin` 中看到，但不复制进本仓库）。
+- 内置的 `firmware/DSCopeU2P20.bin` 仅用于通过官方 FPGA 配置流程加载到未配置的 U2P20；启动加载前校验文件存在且大小合理（341,436 字节），不写入 USB 固件或 EEPROM/NVM。
 - 采集数据、寄存器默认值以实机读回为准；本文档中标为“待验证”的项不要当成既成事实。

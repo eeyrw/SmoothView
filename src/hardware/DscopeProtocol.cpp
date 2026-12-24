@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
 
 namespace sv::dscope {
 namespace {
@@ -117,6 +121,71 @@ uint32_t computeTriggerHpos(int positionPercent, int channels, uint64_t limitSam
     const int pct = std::clamp(positionPercent, 1, 99);
     return static_cast<uint32_t>(static_cast<double>(pct) * channels *
                                  static_cast<double>(limitSamples) / 200.0);
+}
+
+std::string resolveBitstreamPath(const std::string& explicitPath,
+                                 const std::string& executablePath) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    auto isFile = [&](const std::string& path) {
+        if (path.empty()) {
+            return false;
+        }
+        std::error_code existsError;
+        return fs::is_regular_file(path, existsError);
+    };
+    if (!explicitPath.empty()) {
+        // Preserve an explicit path even if missing so the caller can report
+        // the exact file the user requested.
+        return explicitPath;
+    }
+
+    std::vector<std::string> candidates;
+    if (const char* envPath = std::getenv("SMOOTHVIEW_BITSTREAM")) {
+        if (envPath[0] != '\0') {
+            candidates.emplace_back(envPath);
+        }
+    }
+
+    auto addExecutableDir = [&](const fs::path& exe) {
+        if (exe.empty()) {
+            return;
+        }
+        const fs::path dir = exe.parent_path();
+        if (dir.empty()) {
+            return;
+        }
+        candidates.push_back((dir / "firmware" / "DSCopeU2P20.bin").string());
+        candidates.push_back((dir / ".." / "firmware" / "DSCopeU2P20.bin").string());
+        candidates.push_back(
+            (dir / ".." / "share" / "smoothview" / "firmware" / "DSCopeU2P20.bin").string());
+    };
+    if (!executablePath.empty()) {
+        addExecutableDir(fs::absolute(executablePath, ec));
+    }
+#ifdef __linux__
+    {
+        std::error_code linkError;
+        const fs::path self = fs::read_symlink("/proc/self/exe", linkError);
+        if (!linkError) {
+            addExecutableDir(self);
+        }
+    }
+#endif
+    const fs::path cwd = fs::current_path(ec);
+    if (!ec) {
+        candidates.push_back((cwd / "firmware" / "DSCopeU2P20.bin").string());
+        candidates.push_back((cwd / "res" / "DSCopeU2P20.bin").string());
+    }
+#ifdef SMOOTHVIEW_BUNDLED_BITSTREAM
+    candidates.emplace_back(SMOOTHVIEW_BUNDLED_BITSTREAM);
+#endif
+    for (const std::string& candidate : candidates) {
+        if (isFile(candidate)) {
+            return candidate;
+        }
+    }
+    return {};
 }
 
 size_t metadataByteOffset(uint64_t actualSamples, int enabledChannels) {

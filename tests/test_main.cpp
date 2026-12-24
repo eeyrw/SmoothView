@@ -1,6 +1,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 
 #include "smoothview/core/Types.hpp"
@@ -228,6 +229,16 @@ void testDscopeProtocol() {
     CHECK(singleMeta.sampleDivider == 200u);
     CHECK(singleMeta.hwOffset0 == 128 && singleMeta.hwOffset1 == 128);
     CHECK(decodedSampleCount(singleMeta, 2'000'000, 1) == 65536u);
+
+    // Bundled bitstream resolution: default finds firmware/DSCopeU2P20.bin;
+    // an explicit path is preserved so callers can report exact errors.
+    const std::string bundled = resolveBitstreamPath("");
+    std::error_code bitstreamError;
+    CHECK(!bundled.empty());
+    CHECK(std::filesystem::is_regular_file(bundled, bitstreamError));
+    CHECK(bundled.find("DSCopeU2P20.bin") != std::string::npos);
+    CHECK(resolveBitstreamPath("/nonexistent/DSCopeU2P20.bin") ==
+          "/nonexistent/DSCopeU2P20.bin");
 
     // Truncated buffer and wrong packet id must both be rejected.
     CHECK(!parseMetadata(buffer.data(), base + 100, actualSamples, 2).valid);
