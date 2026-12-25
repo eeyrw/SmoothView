@@ -175,6 +175,17 @@ struct DsoMetadata {
     uint8_t ch1Max = 0;
 };
 
+/// A non-AUTO capture with no qualifying trigger edge ends with a valid
+/// trigger header reporting status bit0 clear and an empty DSO status block
+/// (pkt=0xA500, vlen=0, matching sample divider). That is a retryable waiting
+/// state, not a malformed packet or hardware fault.
+inline bool isDsoNoTriggerResponse(const TriggerPosition& trigger,
+                                   const DsoMetadata& metadata, uint32_t expectedDivider) {
+    return trigger.checkId == kTriggerCheckId && (trigger.status & 0x01u) == 0 &&
+           metadata.packetId == kDsoPacketId && metadata.vlen == 0 &&
+           metadata.sampleDivider == expectedDivider;
+}
+
 struct VgaEntry {
     uint16_t vdivMv;
     uint32_t vgain;

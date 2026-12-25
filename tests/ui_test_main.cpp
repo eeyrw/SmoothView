@@ -149,6 +149,18 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(acquireDelayMs));
         }
         ++acquireCount;
+        if ((triggerTimeout || triggerTimeoutsRemaining > 0) &&
+            request.trigger.source != sv::TriggerSource::Auto) {
+            if (triggerTimeoutsRemaining > 0) {
+                --triggerTimeoutsRemaining;
+            }
+            lastFailureValue = sv::CaptureFailure::TriggerTimeout;
+            if (error) {
+                *error = "no trigger event (test)";
+            }
+            return nullptr;
+        }
+        lastFailureValue = sv::CaptureFailure::None;
         return makeCaptureWith(
             request.sampleRateHz ? request.sampleRateHz : 1'000'000ULL,
             request.samplesPerChannel ? request.samplesPerChannel : 8192ULL,
@@ -160,7 +172,12 @@ public:
         return lastRequest;
     }
 
+    sv::CaptureFailure lastFailure() const override { return lastFailureValue; }
+
     std::atomic<int> acquireCount{0};
+    bool triggerTimeout = false;
+    int triggerTimeoutsRemaining = 0;
+    sv::CaptureFailure lastFailureValue = sv::CaptureFailure::None;
     int acquireDelayMs = 0;
     uint64_t nextId = 3000;
     std::mutex requestMutex;
@@ -863,6 +880,86 @@ void testFeatureControlsAndFft() {
         CHECK(applied.channelMask == 0x02u);
         CHECK(applied.trigger.source == sv::TriggerSource::Auto);
         CHECK(r.state.channelNames.size() == 1 && r.state.channelNames[0] == "CH1");
+    }
+
+    // No trigger event should enter a retryable WAITING state, not HW ERROR.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->triggerTimeout = true;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 5;
+        click(options.scheduledInputs, 1, 86.0f, 348.0f); // trigger source CH0
+        const ScenarioResult r = runScenario("31_trigger_waiting", std::move(options));
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Ch0);
+        CHECK(r.state.triggerWaiting);
+        CHECK(r.state.sourceError.empty());
+        CHECK(r.state.captureId == 3000); // keeps the last good frame
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.trigger.source == sv::TriggerSource::Ch0);
+        CHECK(fake->acquireCount.load() >= 1);
+    }
+
+    // The next retry after a trigger timeout succeeds: the WAITING state must
+    // clear and a fresh frame must be applied.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->triggerTimeoutsRemaining = 1;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 10;
+        options.screenshotDelayMs = 650;
+        click(options.scheduledInputs, 1, 86.0f, 348.0f); // trigger source CH0
+        const ScenarioResult r = runScenario("32_trigger_recovery", std::move(options));
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Ch0);
+        CHECK(!r.state.triggerWaiting);
+        CHECK(r.state.sourceError.empty());
+        CHECK(fake->acquireCount.load() >= 2);
+        CHECK(r.state.captureId > 3000);
+    }
+
+    // Stopping while WAITING (or while a stale timeout is still in flight)
+    // must leave the UI stopped rather than stuck on WAITING.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->triggerTimeout = true;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 10;
+        options.screenshotDelayMs = 800;
+        click(options.scheduledInputs, 1, 1436.0f, 29.0f); // Run
+        click(options.scheduledInputs, 3, 86.0f, 348.0f);  // trigger source CH0
+        click(options.scheduledInputs, 25, 1436.0f, 29.0f); // stop
+        const ScenarioResult r = runScenario("33_trigger_timeout_stop", std::move(options));
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Ch0);
+        CHECK(!r.state.running);
+        CHECK(!r.state.triggerWaiting);
+        CHECK(r.state.sourceError.empty());
+        CHECK(fake->acquireCount.load() >= 1);
+    }
+
+    // A delayed CH0 timeout finishing after switching back to AUTO must be
+    // ignored as stale: no WAITING, immediate AUTO retry, fresh frame.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->triggerTimeout = true;
+        fake->acquireDelayMs = 150;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 10;
+        options.screenshotDelayMs = 650;
+        click(options.scheduledInputs, 1, 86.0f, 348.0f); // trigger source CH0
+        click(options.scheduledInputs, 3, 40.0f, 348.0f); // trigger source AUTO
+        const ScenarioResult r = runScenario("34_trigger_stale_auto", std::move(options));
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Auto);
+        CHECK(!r.state.triggerWaiting);
+        CHECK(r.state.sourceError.empty());
+        CHECK(fake->acquireCount.load() >= 2);
+        CHECK(r.state.captureId > 3000);
     }
 }
 

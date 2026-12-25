@@ -16,6 +16,20 @@ enum class TriggerSource : uint8_t {
     Ch0OrCh1 = 4,   // either channel satisfies the condition
 };
 
+/// Far-edge trigger sources need their referenced channels enabled; selecting
+/// a trigger on a disabled channel makes the hardware wait forever.
+inline bool triggerSourceMatchesChannels(TriggerSource source, uint8_t channelMask) {
+    switch (source) {
+    case TriggerSource::Auto: return true;
+    case TriggerSource::Ch0: return (channelMask & 0x01u) != 0;
+    case TriggerSource::Ch1: return (channelMask & 0x02u) != 0;
+    case TriggerSource::Ch0AndCh1:
+    case TriggerSource::Ch0OrCh1:
+        return (channelMask & 0x03u) == 0x03u;
+    default: return false;
+    }
+}
+
 struct TriggerSettings {
     TriggerSource source = TriggerSource::Auto;
     bool falling = false;
@@ -58,6 +72,15 @@ inline constexpr uint64_t kCaptureMaxSamplesPerChannel = 1'000'000;
 /// Maximum record length in single-channel mode (full 2 Mpts memory).
 inline constexpr uint64_t kCaptureSingleMaxSamplesPerChannel = 2'000'000;
 
+/// Reason for the most recent failed acquire(). TriggerTimeout is a normal
+/// waiting state (no edge crossed the configured level yet) rather than a
+/// hardware fault.
+enum class CaptureFailure : uint8_t {
+    None = 0,
+    General,
+    TriggerTimeout,
+};
+
 /// A source that can produce complete captures on demand.
 ///
 /// The UI is agnostic to where captures come from: DSCope USB implements this
@@ -72,8 +95,13 @@ public:
     /// Performs one blocking acquisition using the supplied settings. Returns
     /// nullptr and fills `error` when the device could not deliver a valid
     /// capture. May be called repeatedly (live run, single shot, retry).
+    /// After nullptr, lastFailure() classifies the failure so callers can
+    /// distinguish a normal wait for a trigger edge from a hardware error.
     virtual std::shared_ptr<Capture> acquire(const CaptureRequest& request,
                                              std::string* error) = 0;
+
+    /// Classification of the last failed acquire() on the calling thread.
+    virtual CaptureFailure lastFailure() const { return CaptureFailure::None; }
 };
 
 } // namespace sv

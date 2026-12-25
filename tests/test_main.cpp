@@ -7,6 +7,7 @@
 #include "smoothview/core/Types.hpp"
 #include "smoothview/hardware/DscopeProtocol.hpp"
 #include "smoothview/waveform/Analysis.hpp"
+#include "smoothview/waveform/CaptureSource.hpp"
 #include "smoothview/waveform/Waveform.hpp"
 
 namespace {
@@ -245,6 +246,39 @@ void testDscopeProtocol() {
     CHECK(!parseMetadata(single.data(), singleBase + 100, actualSamples, 1).valid);
     put16(base + 0, 0x1234);
     CHECK(!parseMetadata(buffer.data(), buffer.size(), actualSamples, 2).valid);
+
+    // Trigger source / channel-mask consistency (the UI and the hardware
+    // backend must both reject impossible combinations).
+    CHECK(sv::triggerSourceMatchesChannels(sv::TriggerSource::Auto, 0x01));
+    CHECK(sv::triggerSourceMatchesChannels(sv::TriggerSource::Ch0, 0x01));
+    CHECK(!sv::triggerSourceMatchesChannels(sv::TriggerSource::Ch0, 0x02));
+    CHECK(sv::triggerSourceMatchesChannels(sv::TriggerSource::Ch1, 0x03));
+    CHECK(!sv::triggerSourceMatchesChannels(sv::TriggerSource::Ch1, 0x01));
+    CHECK(sv::triggerSourceMatchesChannels(sv::TriggerSource::Ch0AndCh1, 0x03));
+    CHECK(!sv::triggerSourceMatchesChannels(sv::TriggerSource::Ch0AndCh1, 0x01));
+    CHECK(!sv::triggerSourceMatchesChannels(static_cast<sv::TriggerSource>(9), 0x03));
+
+    // No-trigger status packet: valid header with status bit0 clear, packet
+    // id 0xA500, vlen=0 and matching divider. Any deviation must not be
+    // misclassified as a retryable trigger wait.
+    TriggerPosition noTrigger{};
+    noTrigger.checkId = kTriggerCheckId;
+    noTrigger.status = 0;
+    DsoMetadata emptyMeta = meta;
+    emptyMeta.vlen = 0;
+    CHECK(isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
+    noTrigger.status = 1;
+    CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
+    noTrigger.status = 0;
+    CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 99u));
+    emptyMeta.packetId = 0x1234;
+    CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
+    emptyMeta.packetId = kDsoPacketId;
+    emptyMeta.vlen = 1;
+    CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
+    noTrigger.checkId = 0x11111111u;
+    emptyMeta.vlen = 0;
+    CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
 }
 
 void testRisingEdgeTraceOrdering() {

@@ -70,6 +70,8 @@ struct AppDebugState {
     std::string fftWindow;
     bool fftAverage = false;
     size_t fftSize = 0;
+    bool triggerWaiting = false;
+    std::string sourceError;
 };
 
 class App {
@@ -270,6 +272,7 @@ private:
     std::shared_ptr<Capture> capture_;
     std::shared_ptr<CaptureSource> captureSource_;
     std::string sourceError_;
+    bool triggerWaiting_ = false;
 
     // Request / configuration state. Every setting change bumps configVersion_;
     // worker results carry the version they were captured with so stale results
@@ -297,6 +300,7 @@ private:
     bool captureResultReady_ = false;
     std::shared_ptr<Capture> captureResult_;
     std::string captureResultError_;
+    CaptureFailure captureResultFailure_ = CaptureFailure::None;
     uint64_t captureResultVersion_ = 0;
 
     Viewport view_;

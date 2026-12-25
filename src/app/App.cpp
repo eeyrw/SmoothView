@@ -394,6 +394,8 @@ AppDebugState App::debugState() const {
     state.fftWindow = spectrumWindowName(fftWindow_);
     state.fftAverage = fftAverage_;
     state.fftSize = spectrum_.fftSize;
+    state.triggerWaiting = triggerWaiting_;
+    state.sourceError = sourceError_;
     state.triggerDragActive =
         dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition;
     return state;
@@ -547,7 +549,7 @@ void App::update(uint64_t nowNs) {
             nextAcquireNs_ = nowNs + 80'000'000ULL;
         }
     } else if (forceRecapture_ && dragMode_ == DragMode::None && !mouseDown_) {
-        if (!isCaptureBusy()) {
+        if (!isCaptureBusy() && (!triggerWaiting_ || nowNs >= nextAcquireNs_)) {
             requestHardwareCapture();
         }
     }
@@ -791,12 +793,15 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     backend_.drawLine({dividerX, cy - 12.0f}, {dividerX, cy + 12.0f}, theme::border, 1.0f);
 
     const bool hasSourceError = !sourceError_.empty();
+    const bool triggerWaiting = triggerWaiting_ && !hasSourceError;
     const bool running = running_ && !hasSourceError;
     const bool hardwareBusy =
         captureSource_ && !hasSourceError && (isCaptureBusy() || forceRecapture_);
     const bool activeStatus = running || hardwareBusy;
     const Color statusColor = hasSourceError ? theme::danger
-                                             : (activeStatus ? theme::positive : theme::warning);
+                                             : (triggerWaiting ? theme::warning
+                                                               : (activeStatus ? theme::positive
+                                                                               : theme::warning));
     float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(nowNs - startNs_) * 0.0042f);
     if (activeStatus) {
         const float sinceCapture = static_cast<float>(nowNs - lastAcquireNs_) / 1e9f;
@@ -809,7 +814,10 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     backend_.fillCircle({190.0f, cy}, 3.1f, statusColor);
     const char* statusLabel =
         hasSourceError ? "HW ERROR"
-                       : (hardwareBusy && !running ? "ACQUIRING" : (running ? "RUNNING" : "STOPPED"));
+                       : (triggerWaiting
+                              ? "WAITING"
+                              : (hardwareBusy && !running ? "ACQUIRING"
+                                                          : (running ? "RUNNING" : "STOPPED")));
     drawCaps(statusLabel, 201.0f, cy + 0.5f, 9.2f, statusColor, FontWeight::Bold, HAlign::Left,
              VAlign::Middle, 1.05f);
 
@@ -2083,6 +2091,11 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
             drawText("Source error: " + sourceError_, 32.0f, cy,
                      sans(10.4f, theme::danger, FontWeight::Medium, HAlign::Left, VAlign::Middle));
             backend_.popClip();
+        } else if (triggerWaiting_) {
+            drawText("Waiting for trigger  \xC2\xB7  check signal connection, source and level",
+                     18.0f, cy,
+                     sans(10.4f, theme::warning, FontWeight::Medium, HAlign::Left,
+                          VAlign::Middle));
         } else if (running_ || isCaptureBusy() || forceRecapture_) {
             drawText("DSCope acquiring  \xC2\xB7  FFT of live capture", 18.0f, cy,
                      sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
@@ -2142,6 +2155,10 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
         drawText("Source error: " + sourceError_, 32.0f, cy,
                  sans(10.4f, theme::danger, FontWeight::Medium, HAlign::Left, VAlign::Middle));
         backend_.popClip();
+    } else if (triggerWaiting_) {
+        drawText("Waiting for trigger  \xC2\xB7  check signal connection, source and level",
+                 18.0f, cy,
+                 sans(10.4f, theme::warning, FontWeight::Medium, HAlign::Left, VAlign::Middle));
     } else if (running_ || isCaptureBusy() || forceRecapture_) {
         drawText("DSCope acquiring", 18.0f, cy,
                  sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left, VAlign::Middle));
@@ -2306,18 +2323,26 @@ void App::captureWorkerLoop() {
 
         std::string error;
         std::shared_ptr<Capture> result;
+        CaptureFailure failure = CaptureFailure::General;
         if (captureSource_) {
             try {
                 result = captureSource_->acquire(requestCopy, &error);
+                failure = result ? CaptureFailure::None : captureSource_->lastFailure();
+                if (!result && failure == CaptureFailure::None) {
+                    failure = CaptureFailure::General;
+                }
             } catch (const std::exception& ex) {
                 result.reset();
                 error = std::string("capture source exception: ") + ex.what();
+                failure = CaptureFailure::General;
             } catch (...) {
                 result.reset();
                 error = "capture source exception";
+                failure = CaptureFailure::General;
             }
         } else {
             error = "capture source is not available";
+            failure = CaptureFailure::General;
         }
 
         {
@@ -2325,6 +2350,7 @@ void App::captureWorkerLoop() {
             captureInFlight_ = false;
             captureResult_ = std::move(result);
             captureResultError_ = std::move(error);
+            captureResultFailure_ = failure;
             captureResultReady_ = true;
             captureResultVersion_ = requestVersion;
         }
@@ -2358,6 +2384,7 @@ bool App::pollCaptureResult(uint64_t nowNs) {
     }
     std::shared_ptr<Capture> result;
     std::string error;
+    CaptureFailure failure = CaptureFailure::None;
     bool ready = false;
     uint64_t readyVersion = 0;
     {
@@ -2368,6 +2395,8 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             captureResult_.reset();
             error = std::move(captureResultError_);
             captureResultError_.clear();
+            failure = captureResultFailure_;
+            captureResultFailure_ = CaptureFailure::None;
             readyVersion = captureResultVersion_;
             captureResultReady_ = false;
         }
@@ -2410,13 +2439,37 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             fftAutoView_ = true;
         }
         sourceError_.clear();
+        triggerWaiting_ = false;
         lastAcquireNs_ = nowNs;
         statsDirty_ = true;
         spectrumDirty_ = true;
         nextAcquireNs_ = nowNs;
         return true;
     }
+    if (failure == CaptureFailure::TriggerTimeout) {
+        // A stopped acquisition (or a stale request whose configuration was
+        // replaced while it was in flight) must not leave the UI stuck in
+        // WAITING or throttle the next request.
+        if (!running_ && !forceRecapture_) {
+            triggerWaiting_ = false;
+            nextAcquireNs_ = nowNs;
+            return false;
+        }
+        if (readyVersion != configVersion_) {
+            nextAcquireNs_ = nowNs;
+            return false;
+        }
+        if (!triggerWaiting_) {
+            SDL_Log("SmoothView: waiting for trigger: %s",
+                    (error.empty() ? "no trigger event" : error.c_str()));
+        }
+        triggerWaiting_ = true;
+        sourceError_.clear();
+        nextAcquireNs_ = nowNs + 120'000'000ULL;
+        return false;
+    }
     sourceError_ = error.empty() ? "capture failed" : error;
+    triggerWaiting_ = false;
     running_ = false;
     forceRecapture_ = false;
     SDL_Log("SmoothView: capture source error: %s", sourceError_.c_str());
@@ -2525,16 +2578,7 @@ double App::triggerChannelOffset() const {
 
 bool App::triggerSourceUsable(TriggerSource source) const {
     const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
-    switch (source) {
-    case TriggerSource::Auto: return true;
-    case TriggerSource::Ch0: return (mask & 0x01u) != 0;
-    case TriggerSource::Ch1: return (mask & 0x02u) != 0;
-    case TriggerSource::Ch0AndCh1:
-    case TriggerSource::Ch0OrCh1:
-        return mask == 0x03u;
-    default:
-        return false;
-    }
+    return triggerSourceMatchesChannels(source, mask);
 }
 
 void App::recomputeSpectrum() {
@@ -3367,6 +3411,8 @@ void App::activateTarget(const HitTarget& target) {
             lastAcquireNs_ = now;
         } else {
             forceRecapture_ = false;
+            triggerWaiting_ = false;
+            nextAcquireNs_ = now;
         }
         break;
     }

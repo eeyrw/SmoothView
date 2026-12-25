@@ -37,12 +37,14 @@ public:
     std::string name() const override { return "DSCope U2P20"; }
     std::shared_ptr<Capture> acquire(const CaptureRequest& request,
                                      std::string* error) override;
+    CaptureFailure lastFailure() const override { return lastFailure_; }
 
 private:
     struct Impl;
     DscopeConfig config_;
     std::unique_ptr<Impl> impl_;
     bool opened_ = false;
+    CaptureFailure lastFailure_ = CaptureFailure::None;
 };
 
 } // namespace sv

@@ -415,6 +415,21 @@ struct DscopeSource::Impl {
             error = "invalid channel mask (expected 2CH, CH0 or CH1)";
             return false;
         }
+        switch (request.trigger.source) {
+        case TriggerSource::Auto:
+        case TriggerSource::Ch0:
+        case TriggerSource::Ch1:
+        case TriggerSource::Ch0AndCh1:
+        case TriggerSource::Ch0OrCh1:
+            break;
+        default:
+            error = "unsupported trigger source";
+            return false;
+        }
+        if (!triggerSourceMatchesChannels(request.trigger.source, mask)) {
+            error = "trigger source references a disabled channel";
+            return false;
+        }
         channelMask = mask;
         enabledChannels = ((mask & 1u) ? 1 : 0) + ((mask & 2u) ? 1 : 0);
         const bool single = enabledChannels == 1;
@@ -629,7 +644,9 @@ struct DscopeSource::Impl {
         return true;
     }
 
-    std::shared_ptr<Capture> acquire(const CaptureRequest& request, std::string& error) {
+    std::shared_ptr<Capture> acquire(const CaptureRequest& request, std::string& error,
+                                     CaptureFailure& failure) {
+        failure = CaptureFailure::None;
         if (!configureDso(request, error)) {
             return nullptr;
         }
@@ -673,7 +690,25 @@ struct DscopeSource::Impl {
         const DsoMetadata metadata =
             parseMetadata(data.data(), static_cast<size_t>(got), actualSamples, enabledChannels);
         if (!metadata.valid) {
-            error = "invalid DSO metadata packet";
+            // With a real edge trigger source and no signal crossing the level,
+            // the FPGA returns a valid trigger header with status bit0 clear
+            // and an empty status block instead of a capture. Treat that as a
+            // retryable "waiting for trigger" state rather than a hardware fault.
+            if (request.trigger.source != TriggerSource::Auto &&
+                isDsoNoTriggerResponse(trigger, metadata, divider)) {
+                error = "no trigger event (check signal connection, trigger source and level)";
+                failure = CaptureFailure::TriggerTimeout;
+                return nullptr;
+            }
+            if (metadata.packetId == kDsoPacketId && metadata.sampleDivider != divider) {
+                error = "sample divider mismatch (packet " +
+                        std::to_string(metadata.sampleDivider) + ", expected " +
+                        std::to_string(divider) + ")";
+            } else if (metadata.packetId == kDsoPacketId && metadata.vlen == 0) {
+                error = "empty DSO capture packet (vlen=0)";
+            } else {
+                error = "invalid DSO metadata packet";
+            }
             return nullptr;
         }
         if (metadata.sampleDivider != divider) {
@@ -820,9 +855,15 @@ std::shared_ptr<Capture> DscopeSource::acquire(const CaptureRequest& request, st
     std::string& error = errorOut ? *errorOut : localError;
     if (!opened_ || !impl_) {
         error = "DSCope device is not open";
+        lastFailure_ = CaptureFailure::General;
         return nullptr;
     }
-    return impl_->acquire(request, error);
+    CaptureFailure failure = CaptureFailure::None;
+    std::shared_ptr<Capture> result = impl_->acquire(request, error, failure);
+    lastFailure_ = result ? CaptureFailure::None
+                          : (failure == CaptureFailure::None ? CaptureFailure::General
+                                                             : failure);
+    return result;
 }
 
 } // namespace sv
