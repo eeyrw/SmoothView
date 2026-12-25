@@ -19,7 +19,7 @@ file(WRITE "${_smoothview_apps_dir}/smoothview.desktop"
 "Terminal=false\n"
 "Categories=Science;Electronics;Engineering;\n"
 "Keywords=oscilloscope;DSCope;waveform;scope;USB;\n"
-"StartupNotify=true\n"
+"StartupNotify=false\n"
 "StartupWMClass=SmoothView\n")
 
 find_program(_smoothview_update_desktop update-desktop-database)

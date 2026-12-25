@@ -1,6 +1,12 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -18,13 +24,14 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.6.0";
+constexpr const char* kVersion = "0.6.2";
 
 struct CommandLine {
     int width = 1500;
     int height = 940;
     bool allowSoftware = false;
     bool startPaused = false;
+    bool noDialog = false;
     std::string screenshotPath;
     int screenshotFrames = 2;
     int screenshotDelayMs = 0;
@@ -57,6 +64,7 @@ void printUsage() {
         "  --screenshot FILE.bmp     Render the UI, save a BMP screenshot and exit\n"
         "  --frames N                Frames to render before --screenshot (default 2)\n"
         "  --screenshot-delay-ms N   Keep the loop paced for N ms before screenshotting\n"
+        "  --no-dialog               Do not show the graphical device-error dialog\n"
         "  --version                 Print version and exit\n"
         "  --help                    Show this help\n"
         "\n"
@@ -128,6 +136,8 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
             options.allowSoftware = true;
         } else if (arg == "--paused") {
             options.startPaused = true;
+        } else if (arg == "--no-dialog") {
+            options.noDialog = true;
         } else if (arg == "--width" || arg == "--height" || arg == "--frames" ||
                    arg == "--screenshot" || arg == "--screenshot-delay-ms" ||
                    arg == "--source" || arg == "--channels" || arg == "--bitstream" || arg == "--rate" ||
@@ -223,6 +233,40 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
     return true;
 }
 
+bool stderrIsTerminal() {
+#ifdef _WIN32
+    return _isatty(_fileno(stderr)) != 0;
+#else
+    return isatty(STDERR_FILENO) != 0;
+#endif
+}
+
+bool promptHardwareRetry(const std::string& details) {
+    const SDL_MessageBoxButtonData buttons[] = {
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Quit"},
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, 1, "Retry"},
+    };
+    const std::string message =
+        "SmoothView could not open the DSCope U2P20 oscilloscope.\n\n"
+        "Check that the oscilloscope is connected by USB and is not in use by another "
+        "application (for example DSView), then click Retry.\n\n"
+        "Details: " + details;
+    SDL_MessageBoxData data{};
+    data.flags = SDL_MESSAGEBOX_ERROR;
+    data.window = nullptr;
+    data.title = "SmoothView - Oscilloscope not connected";
+    data.message = message.c_str();
+    data.numbuttons = 2;
+    data.buttons = buttons;
+    data.colorScheme = nullptr;
+    int buttonId = 0;
+    if (!SDL_ShowMessageBox(&data, &buttonId)) {
+        std::fprintf(stderr, "SmoothView: could not show error dialog: %s\n", SDL_GetError());
+        return false;
+    }
+    return buttonId == 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -231,9 +275,22 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Acquire real hardware data before creating any window. There is no
-    // simulated-signal fallback: if the DSCope source is unavailable, exit
-    // with a clear error instead of showing synthetic waveforms.
+    const bool screenshotMode = !options.screenshotPath.empty();
+
+    SDL_SetAppMetadata("SmoothView", kVersion, "dev.smoothview.app");
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "SmoothView: SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    // Acquire real hardware data before creating the main window. There is no
+    // simulated-signal fallback; failures are reported to stderr and, when
+    // launched from the desktop menu (no terminal), via a Retry/Quit dialog so
+    // a missing oscilloscope never leaves the launcher looking hung.
+    const char* noDialogEnv = std::getenv("SMOOTHVIEW_NO_DIALOG");
+    const bool dialogDisabled = options.noDialog ||
+                                (noDialogEnv && noDialogEnv[0] != '\0' && std::string(noDialogEnv) != "0");
+    const bool canPrompt = !screenshotMode && !dialogDisabled && !stderrIsTerminal();
     std::shared_ptr<sv::CaptureSource> captureSource;
     std::shared_ptr<sv::Capture> initialCapture;
     sv::CaptureRequest initialRequest;
@@ -246,12 +303,6 @@ int main(int argc, char** argv) {
     config.samplesPerChannel = options.samplesPerChannel;
     config.vdivMv = static_cast<uint16_t>(options.vdivMv);
     config.offset = static_cast<uint16_t>(options.offset);
-    auto source = std::make_shared<sv::DscopeSource>(config);
-    std::string sourceError;
-    if (!source->open(&sourceError)) {
-        std::fprintf(stderr, "SmoothView: DSCope U2P20 unavailable: %s\n", sourceError.c_str());
-        return 1;
-    }
     initialRequest.vdivMv = config.vdivMv;
     initialRequest.sampleRateHz = config.sampleRateHz;
     initialRequest.samplesPerChannel = config.samplesPerChannel;
@@ -266,13 +317,31 @@ int main(int argc, char** argv) {
     } else {
         initialRequest.channelMask = 0x03;
     }
-    initialCapture = source->acquire(initialRequest, &sourceError);
-    if (!initialCapture) {
-        std::fprintf(stderr, "SmoothView: DSCope initial capture failed: %s\n",
-                     sourceError.c_str());
-        return 1;
+    for (;;) {
+        auto source = std::make_shared<sv::DscopeSource>(config);
+        std::string sourceError;
+        if (!source->open(&sourceError)) {
+            std::fprintf(stderr, "SmoothView: DSCope U2P20 unavailable: %s\n",
+                         sourceError.c_str());
+            if (canPrompt && promptHardwareRetry(sourceError)) {
+                continue;
+            }
+            SDL_Quit();
+            return 1;
+        }
+        initialCapture = source->acquire(initialRequest, &sourceError);
+        if (!initialCapture) {
+            std::fprintf(stderr, "SmoothView: DSCope initial capture failed: %s\n",
+                         sourceError.c_str());
+            if (canPrompt && promptHardwareRetry(sourceError)) {
+                continue;
+            }
+            SDL_Quit();
+            return 1;
+        }
+        captureSource = source;
+        break;
     }
-    captureSource = source;
     std::printf("Source: DSCope U2P20 | %llu Sa/s | %llu samples/ch | %d mV/div | offset %d\n",
                 static_cast<unsigned long long>(config.sampleRateHz),
                 static_cast<unsigned long long>(config.samplesPerChannel), config.vdivMv,
@@ -284,16 +353,9 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "SmoothView: this build has no DSCope hardware capture source (libusb-1.0 was "
                  "not found at configure time). Simulated demo waveforms are no longer included.\n");
+    SDL_Quit();
     return 1;
 #endif
-
-    SDL_SetAppMetadata("SmoothView", kVersion, "dev.smoothview.app");
-    if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "SmoothView: SDL_Init failed: %s\n", SDL_GetError());
-        return 1;
-    }
-
-    const bool screenshotMode = !options.screenshotPath.empty();
     SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (screenshotMode) {
         flags |= SDL_WINDOW_HIDDEN;

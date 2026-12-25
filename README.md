@@ -155,6 +155,7 @@ SmoothView [options]
   --screenshot FILE.bmp     渲染 UI、保存 BMP 截图后退出（离屏/自动化用）
   --frames N                --screenshot 前额外渲染的帧数（默认 2）
   --screenshot-delay-ms N   按正常帧率运行 N ms 后再截图（无头验证实时采集）
+  --no-dialog               不显示设备未连接的图形错误对话框（脚本/CI 用）
   --version / --help
 ```
 
@@ -217,7 +218,7 @@ DEB 包依赖系统提供 `libusb-1.0-0`、`libfftw3-single3`、`libsdl3-0`；�
 
 硬件运行说明：
 
-- 启动时在创建窗口前完成设备打开与首帧采集；失败时打印原因并直接退出，绝不回退到模拟信号。
+- 启动时在创建窗口前完成设备打开与首帧采集；失败时打印原因并直接退出，绝不回退到模拟信号。从应用菜单启动且示波器未连接/被占用时，会显示带 `Retry / Quit` 的图形错误对话框（等待插上设备后重试），不会显示空白窗口或卡在启动器；终端/脚本可用 `--no-dialog` 或 `SMOOTHVIEW_NO_DIALOG=1` 关闭对话框。桌面菜单项关闭 `StartupNotify`，避免未连接设备时桌面启动器一直转圈。
 - 重新插拔设备后 FPGA 位流会丢失，`SmoothView` 会自动加载内置的 `firmware/DSCopeU2P20.bin`（搜索顺序：`--bitstream` 参数、`SMOOTHVIEW_BITSTREAM` 环境变量、可执行文件/安装前缀旁、当前目录、构建期仓库路径）；支持 `cmake --install` 将位流安装到 `share/smoothview/firmware/`。
 - `--paused` 只影响首帧之后是否自动继续采集，不会跳过首帧。
 - 运行中采集失败会保留最后一帧，顶部显示 `HW ERROR`，状态栏显示错误文本并停止自动采集；可按 `Run` / `Single` 重试。
