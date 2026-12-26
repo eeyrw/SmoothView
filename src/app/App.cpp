@@ -1911,10 +1911,15 @@ void App::drawRangeWarnings(const Layout& layout) {
         return;
     }
     const Rect& plot = layout.plot;
+    const float minBandH = std::max(22.0f, plot.h * 0.038f);
     std::vector<std::string> highNames;
     std::vector<std::string> lowNames;
     bool highCanIncrease = false;
     bool lowCanIncrease = false;
+    bool highHasBoundary = false;
+    bool lowHasBoundary = false;
+    float highBoundaryY = plot.y + 1.0f + minBandH;
+    float lowBoundaryY = plot.bottom() - 1.0f - minBandH;
     constexpr uint16_t kMaxVdiv = kCaptureVdivChoicesMv[
         sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]) - 1];
     for (const Channel& channel : capture_->channels) {
@@ -1933,25 +1938,49 @@ void App::drawRangeWarnings(const Layout& layout) {
         if (channel.outOfRangeHigh) {
             highNames.push_back(channel.name);
             highCanIncrease = highCanIncrease || canIncrease;
+            if (channel.inputRangeKnown) {
+                const float y = static_cast<float>(
+                    view_.yForVoltage(channel.inputLimitHighVolts + channel.offset, plot));
+                if (std::isfinite(y)) {
+                    highBoundaryY = highHasBoundary ? std::max(highBoundaryY, y) : y;
+                    highHasBoundary = true;
+                }
+            }
         }
         if (channel.outOfRangeLow) {
             lowNames.push_back(channel.name);
             lowCanIncrease = lowCanIncrease || canIncrease;
+            if (channel.inputRangeKnown) {
+                const float y = static_cast<float>(
+                    view_.yForVoltage(channel.inputLimitLowVolts + channel.offset, plot));
+                if (std::isfinite(y)) {
+                    lowBoundaryY = lowHasBoundary ? std::min(lowBoundaryY, y) : y;
+                    lowHasBoundary = true;
+                }
+            }
         }
     }
     if (highNames.empty() && lowNames.empty()) {
         return;
     }
 
-    const float bandH = std::max(22.0f, plot.h * 0.038f);
     auto drawBand = [&](bool highSide, const std::vector<std::string>& names,
-                        bool canIncrease) {
+                        bool canIncrease, bool hasBoundary, float boundaryY) {
         if (names.empty()) {
             return;
         }
-        const Rect band{plot.x + 1.0f,
-                        highSide ? plot.y + 1.0f : plot.bottom() - bandH - 1.0f,
-                        plot.w - 2.0f, bandH};
+        // Extend the warning over the whole out-of-range region: from the plot
+        // edge down/up to the actual ADC usable-range boundary (clipping level).
+        float bandTop = plot.y + 1.0f;
+        float bandBottom = plot.bottom() - 1.0f;
+        if (highSide) {
+            const float limit = hasBoundary ? boundaryY : plot.y + 1.0f + minBandH;
+            bandBottom = std::clamp(limit, plot.y + 1.0f + minBandH, plot.bottom() - 1.0f);
+        } else {
+            const float limit = hasBoundary ? boundaryY : plot.bottom() - 1.0f - minBandH;
+            bandTop = std::clamp(limit, plot.y + 1.0f, plot.bottom() - 1.0f - minBandH);
+        }
+        const Rect band{plot.x + 1.0f, bandTop, plot.w - 2.0f, std::max(1.0f, bandBottom - bandTop)};
         backend_.fillRect(band, theme::danger.withAlpha(0.16f));
         backend_.fillRect({band.x,
                            highSide ? band.bottom() - 1.0f : band.y,
@@ -1976,7 +2005,9 @@ void App::drawRangeWarnings(const Layout& layout) {
         const float textW = backend_.measureText(label, style).x;
         const float pillW = textW + 16.0f;
         const float pillH = 18.0f;
-        const Rect pill{plot.right() - 10.0f - pillW, band.centerY() - pillH * 0.5f,
+        const float inset = std::min(4.0f, std::max(0.0f, (band.h - pillH) * 0.5f));
+        const Rect pill{plot.right() - 10.0f - pillW,
+                        highSide ? band.y + inset : band.bottom() - pillH - inset,
                         pillW, pillH};
         backend_.fillRoundedRect(pill, 3.0f, Color::fromHex(0x16080A, 245));
         drawText(label, pill.x + 8.0f, pill.centerY() + 0.5f, style);
@@ -1984,8 +2015,8 @@ void App::drawRangeWarnings(const Layout& layout) {
             addTarget(Action::FixClippedRange, pill);
         }
     };
-    drawBand(true, highNames, highCanIncrease);
-    drawBand(false, lowNames, lowCanIncrease);
+    drawBand(true, highNames, highCanIncrease, highHasBoundary, highBoundaryY);
+    drawBand(false, lowNames, lowCanIncrease, lowHasBoundary, lowBoundaryY);
 }
 
 void App::drawTriggerOverlay(const Layout& layout) {

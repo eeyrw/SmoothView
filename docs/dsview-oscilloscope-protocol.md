@@ -476,7 +476,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.7.8）
+## 9. SmoothView 硬件后端现状（v0.7.9）
 
 已实现并接入 UI 的部分：
 
@@ -509,7 +509,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 - 无触发事件（已实机矩阵排查）：非 AUTO 触发源且没有信号跨过电平/触发条件不满足时，硬件约 0.3 s 后返回触发头状态位与空状态块 `pkt_id=0xA500`、`vlen=0`、`sample_divider` 与请求一致（快速时基下 `status bit0=0`；慢速长记录下可能出现 `status bit0=1` 但状态块 `triggerFlag=1`）；该行为与触发源（CH0/CH1/C0&C1/C0|C1）、单/双通道、采样率（10 kSa/s–200 MSa/s）、点数（8 kpts–2 Mpts）、电平、余量及 holdoff 无关。SmoothView 用 `isDsoNoTriggerResponse()` 核对触发头、`pkt_id`、`vlen=0`、分频及无触发标志（`triggerFlag` 或 `status bit0=0`）后分类为可重试的 `CaptureFailure::TriggerTimeout`，保留上一帧并显示 `WAITING`，后台持续重试直到信号出现；停止或切换配置后的旧请求超时不会污染状态，AUTO 模式下若出现空包仍按真实错误处理。
 - 触发辅助：`TRIGGER` 面板 `AUTO LVL` 与视野外触发提示条可将电平设为当前触发通道可见信号 `(min+max)/2` 的 50% 中点；电平线超出当前 Y 视野时在画布上/下边缘显示可点击提示条；`AUTO RANGE` / `AUTO` 在自动量程时同步计算并设置该触发电平。
 - 触发源校验：后端与 UI 共用 `triggerSourceMatchesChannels()`；单通道模式下引用已禁用通道或组合触发会在配置阶段立即报错/回落，不会访问硬件后伪装成无触发等待。
-- 输入超量程检测（对齐 DSView）：参考 DSView `DsoSnapshot::append_data()`，逐样本检查原始 ADC 码，`raw < ref_min(10)` 记为正/高端超量程，`raw > ref_max(245)` 记为负/低端超量程。波形框顶部/底部绘制红色半透明警示带与文字，通道卡片显示 `CLIP`，点击警示文字将超量程通道输入量程提升一档后重采（到 ±10 V 上限时提示 MAX INPUT RANGE）。DSView 的 `SR_DF_OVERFLOW/HW_STATUS.OVERFLOW` 仅用于逻辑流带宽溢出，不用于 DSO 模拟量超量程。
+- 输入超量程检测（对齐 DSView）：参考 DSView `DsoSnapshot::append_data()`，逐样本检查原始 ADC 码，`raw < ref_min(10)` 记为正/高端超量程，`raw > ref_max(245)` 记为负/低端超量程。采集同时记录 `inputLimitHigh/LowVolts`（raw=10/245 经 `(hw_offset-raw)*scale` 换算的实际电压边界）；波形框顶部/底部红色半透明警示带从边框延伸到该量程边界所对应的屏幕位置（随 Y 平移/缩放/通道偏置动态更新），通道卡片显示 `CLIP`，点击警示文字将超量程通道输入量程提升一档后重采（到 ±10 V 上限时提示 MAX INPUT RANGE）。DSView 的 `SR_DF_OVERFLOW/HW_STATUS.OVERFLOW` 仅用于逻辑流带宽溢出，不用于 DSO 模拟量超量程。
 - UI 输入量程与显示网格：每个硬件通道卡片显示 `INPUT ±… V`（硬件 ADC 输入量程，由 vdiv 档位换算：满量程 10 格，即 ±5×vdiv，对应 ±50 mV–±10 V），两侧 `-`/`+` 手工步进且只影响该通道；通道区右上角 `AUTO RANGE`（以及画布 `AUTO` / 键 `A`）自动量程后立即刷新并下发 `CaptureRequest::channels[ch].vdivMv`。波形顶部 `VIEW Y .../div` 是软件显示网格缩放，与硬件输入量程是不同概念，不再共用 `/div` 命名；
 - UI 测量面板：时间模式下按所有使能通道分区同时显示 `VPP / RMS / FREQUENCY / MEAN`（通道越多分区越紧凑，测量区高度自适应）；FFT 模式仍显示选中通道的频谱指标。
 - UI 网格与电压标尺：顶部 `X/Y .../div (major)` 表示粗网格（大网格）的实际间距，细网格为大网格的 1/4（2×10ⁿ 步长）或 1/5；时间视图右侧按可见通道绘制与水平大网格对齐的独立彩色标尺与 0 V 参考线（单位 `V/mV/µV` 显示在标尺顶部通道标题中，刻度数字不再重复单位），读数已扣除该通道显示 offset，因此直接对应波形信号电压；拖动通道轨迹或其标尺只更新该通道并同步其标尺，拖动画布平移 X/Y 时所有标尺一起变化。切换 AC 耦合后仅重配纵向范围，使 AC 波形围绕 0 V 参考线居中且不丢失时间缩放。

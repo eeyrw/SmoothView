@@ -791,6 +791,14 @@ struct DscopeSource::Impl {
             capture->channels[0].outOfRangeLow = low0;
             capture->channels[1].outOfRangeHigh = high1;
             capture->channels[1].outOfRangeLow = low1;
+            for (int ch = 0; ch < kChannels; ++ch) {
+                Channel& channel = capture->channels[static_cast<size_t>(ch)];
+                const int zero = ch == 0 ? zero0 : zero1;
+                const float scale = voltageScaleVoltsPerCount(currentVdiv[ch]);
+                channel.inputRangeKnown = true;
+                channel.inputLimitHighVolts = static_cast<float>((zero - kRefMin) * scale);
+                channel.inputLimitLowVolts = static_cast<float>((zero - kRefMax) * scale);
+            }
         } else {
             const int active = (channelMask & 0x01u) ? 0 : 1;
             capture->channels.resize(1);
@@ -817,6 +825,9 @@ struct DscopeSource::Impl {
             }
             channel.outOfRangeHigh = high;
             channel.outOfRangeLow = low;
+            channel.inputRangeKnown = true;
+            channel.inputLimitHighVolts = static_cast<float>((zero - kRefMin) * scale);
+            channel.inputLimitLowVolts = static_cast<float>((zero - kRefMax) * scale);
         }
         return capture;
     }

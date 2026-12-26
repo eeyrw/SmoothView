@@ -791,6 +791,11 @@ void testRangeWarnings() {
         auto clipped = fake->makeCapture();
         clipped->channels[0].outOfRangeHigh = true;
         clipped->channels[1].outOfRangeLow = true;
+        for (sv::Channel& channel : clipped->channels) {
+            channel.inputRangeKnown = true;
+            channel.inputLimitHighVolts = 2.05f;
+            channel.inputLimitLowVolts = -0.05f;
+        }
         sv::AppOptions options;
         options.captureSource = fake;
         options.initialCapture = clipped;

@@ -23,6 +23,11 @@ struct Channel {
     /// the positive/high rail; high raw codes are the negative/low rail.
     bool outOfRangeHigh = false;
     bool outOfRangeLow = false;
+    /// Voltages corresponding to DSView's usable ADC window boundaries
+    /// (raw=ref_min/ref_max) for this capture, when known from hardware.
+    bool inputRangeKnown = false;
+    float inputLimitHighVolts = 0.0f;
+    float inputLimitLowVolts = 0.0f;
 
     /// Sample values in volts.
     std::vector<float> samples;
