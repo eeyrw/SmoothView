@@ -298,6 +298,42 @@ std::string formatTickValue(double value, double step, double maxAbs, bool timeA
     return buffer;
 }
 
+struct VoltageTickFormat {
+    const char* prefix = "";
+    const char* unit = "V";
+    double scale = 1.0;
+};
+
+VoltageTickFormat voltageTickFormat(double maxAbs) {
+    VoltageTickFormat format;
+    const double magnitude = std::max(std::fabs(maxAbs), 1e-300);
+    if (magnitude >= 1.0) {
+        format.prefix = "";
+        format.unit = "V";
+        format.scale = 1.0;
+    } else if (magnitude >= 1e-3) {
+        format.prefix = "m";
+        format.unit = "mV";
+        format.scale = 1e-3;
+    } else {
+        format.prefix = "\xC2\xB5";
+        format.unit = "\xC2\xB5V";
+        format.scale = 1e-6;
+    }
+    return format;
+}
+
+std::string formatChannelTickValue(double value, double step, double maxAbs) {
+    const VoltageTickFormat format = voltageTickFormat(maxAbs);
+    const double scaledStep = step / format.scale;
+    const int decimals = std::clamp(std::max(1, decimalsForStep(scaledStep)), 0, 6);
+    const double scaledValue =
+        std::fabs(value) < step * 1e-6 ? 0.0 : value / format.scale;
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%.*f", decimals, scaledValue);
+    return buffer;
+}
+
 std::string formatCount(size_t count) {
     char buffer[64];
     if (count >= 1'000'000) {
@@ -1731,13 +1767,15 @@ void App::drawAxesAndGrid(const Layout& layout) {
         backend_.fillRect({column.x + 6.0f, plot.y + 3.0f,
                            std::max(8.0f, column.w - 12.0f), 1.5f},
                           channel.color.withAlpha(0.72f));
-        drawCaps(channel.name, column.x + 7.0f, plot.y + 13.5f, 8.4f, channel.color,
-                 FontWeight::Bold, HAlign::Left, VAlign::Middle, 0.95f);
-
         const double channelMin = view_.yMin - channel.offset;
         const double channelMax = view_.yMax - channel.offset;
         const double channelMaxAbs =
             std::max(std::fabs(channelMin), std::fabs(channelMax));
+        const VoltageTickFormat unitFormat = voltageTickFormat(channelMaxAbs);
+        const std::string rulerTitle =
+            channel.name + " \xC2\xB7 " + unitFormat.unit;
+        drawText(rulerTitle, column.x + 7.0f, plot.y + 13.5f,
+                 sans(9.2f, channel.color, FontWeight::Bold, HAlign::Left, VAlign::Middle));
         const float zeroY = static_cast<float>(view_.yForVoltage(channel.offset, plot));
         const bool zeroInLabelArea =
             zeroY > plot.y + 25.0f && zeroY <= plot.bottom() + 1.0f;
@@ -1768,7 +1806,7 @@ void App::drawAxesAndGrid(const Layout& layout) {
                 continue;
             }
             const std::string label =
-                formatTickValue(channelVoltage, yt.majorStep, channelMaxAbs, false);
+                formatChannelTickValue(channelVoltage, yt.majorStep, channelMaxAbs);
             const Color labelColor = isZero ? channel.color
                                             : channel.color.withAlpha(emphasized ? 0.92f : 0.74f);
             drawText(label, column.x + 7.0f, y,
@@ -1781,7 +1819,7 @@ void App::drawAxesAndGrid(const Layout& layout) {
         // an explicit coloured 0 V marker so the zero reference stays visible.
         if (zeroNeedsMarker && !zeroLabelDrawn) {
             backend_.drawLine({column.x, zeroY}, {column.x + 6.0f, zeroY}, channel.color, 1.5f);
-            drawText("0 V", column.x + 7.0f, zeroY,
+            drawText("0", column.x + 7.0f, zeroY,
                      mono(9.4f, channel.color, FontWeight::Bold, HAlign::Left, VAlign::Middle));
         }
     }
