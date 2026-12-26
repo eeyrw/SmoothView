@@ -19,21 +19,21 @@ inline float mapScreenY(double value, double offset, const Viewport& viewport,
 
 } // namespace
 
-std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewport,
-                                   const Rect& plot, double sampleRate, float clampMargin) {
-    std::vector<TracePoint> points;
+TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewport,
+                                 const Rect& plot, double sampleRate, float clampMargin) {
+    TraceGeometry geometry;
     const auto& samples = channel.samples;
     const size_t n = samples.size();
     if (n < 2 || plot.w <= 0.0f || plot.h <= 0.0f || sampleRate <= 0.0 ||
         viewport.spanX() <= 0.0 || viewport.spanY() <= 0.0) {
-        return points;
+        return geometry;
     }
 
     const double dataEnd = static_cast<double>(n - 1) / sampleRate;
     const double visibleT0 = std::max(0.0, viewport.xMin);
     const double visibleT1 = std::min(dataEnd, viewport.xMax);
     if (visibleT1 < visibleT0) {
-        return points;
+        return geometry;
     }
 
     const long long firstSample =
@@ -43,7 +43,7 @@ std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewp
         static_cast<long long>(std::ceil(visibleT1 * sampleRate)), 0LL,
         static_cast<long long>(n - 1));
     if (lastSample <= firstSample) {
-        return points;
+        return geometry;
     }
 
     const double samplesPerPixel =
@@ -55,11 +55,13 @@ std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewp
     auto mapY = [&](double value) { return mapScreenY(value, channel.offset, viewport, plot, clampMargin); };
 
     if (samplesPerPixel <= kEnvelopeThreshold) {
-        points.reserve(static_cast<size_t>(lastSample - firstSample + 1));
+        geometry.polyline.reserve(static_cast<size_t>(lastSample - firstSample + 1));
         for (long long i = firstSample; i <= lastSample; ++i) {
-            points.push_back({mapX(static_cast<double>(i) / sampleRate), mapY(samples[static_cast<size_t>(i)])});
+            geometry.polyline.push_back(
+                {mapX(static_cast<double>(i) / sampleRate),
+                 mapY(samples[static_cast<size_t>(i)])});
         }
-        return points;
+        return geometry;
     }
 
     const int columns = std::max(1, static_cast<int>(std::ceil(plot.w)));
@@ -70,12 +72,11 @@ std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewp
         std::ceil((visibleT1 - viewport.xMin) / span * static_cast<double>(columns))) - 1;
     firstColumn = std::clamp(firstColumn, 0, columns - 1);
     lastColumn = std::clamp(lastColumn, firstColumn, columns - 1);
-    points.reserve(static_cast<size_t>(lastColumn - firstColumn + 1) * 2);
-    // A column that spans a large vertical distance (more than ~7.5% of the
-    // plot) is drawn as a min/max envelope. Smooth signals whose variation
-    // inside one pixel column is small are represented by the column mean:
-    // this avoids jagged "fins" on clean sine waves while still revealing
-    // high-frequency envelopes and fast edges.
+    geometry.polyline.reserve(static_cast<size_t>(lastColumn - firstColumn + 1));
+    geometry.envelopeSegments.reserve(
+        static_cast<size_t>(lastColumn - firstColumn + 1) * 2);
+    // Columns whose vertical excursion is below this threshold are part of the
+    // smooth mean curve; larger jumps also emit an independent min/max bar.
     const float envelopeThresholdPx = std::max(6.0f, plot.h * 0.075f);
 
     for (int column = firstColumn; column <= lastColumn; ++column) {
@@ -114,33 +115,23 @@ std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewp
 
         const float x = static_cast<float>(
             plot.x + (static_cast<double>(column) + 0.5) / columns * plot.w);
-        const float maxY = mapY(maximum);
-        const float minY = mapY(minimum);
-        const float rangePx = (maximum - minimum) / static_cast<float>(viewport.spanY()) * plot.h;
+        const double mean = sum / static_cast<double>(count);
+        geometry.polyline.push_back({x, mapY(mean)});
 
+        const float rangePx =
+            (maximum - minimum) / static_cast<float>(viewport.spanY()) * plot.h;
         if (rangePx > envelopeThresholdPx) {
-            // Emit the envelope point nearest to the previous sample first.
-            // A fixed top->bottom order makes rising edges zig-zag (jump to
-            // the top, fold back to the bottom, then jump again), which shows
-            // up as broken/ghosted rising edges on square waves.
-            float firstY = maxY;
-            float secondY = minY;
-            if (!points.empty() &&
-                std::abs(minY - points.back().y) < std::abs(maxY - points.back().y)) {
-                firstY = minY;
-                secondY = maxY;
-            }
-            points.push_back({x, firstY});
-            if (std::abs(secondY - firstY) > 0.15f) {
-                points.push_back({x, secondY});
-            }
-        } else {
-            const double mean = sum / static_cast<double>(count);
-            points.push_back({x, mapY(mean)});
+            geometry.envelopeSegments.push_back({x, mapY(minimum)});
+            geometry.envelopeSegments.push_back({x, mapY(maximum)});
         }
     }
 
-    return points;
+    return geometry;
+}
+
+std::vector<TracePoint> buildTrace(const Channel& channel, const Viewport& viewport,
+                                   const Rect& plot, double sampleRate, float clampMargin) {
+    return buildTraceGeometry(channel, viewport, plot, sampleRate, clampMargin).polyline;
 }
 
 VerticalSpan traceSpanAtX(const Channel& channel, const Viewport& viewport,

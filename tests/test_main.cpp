@@ -332,8 +332,9 @@ void testDscopeProtocol() {
 
 void testRisingEdgeTraceOrdering() {
     // 10 pixel columns, 1000 samples each. Column 4 is a rising step from -1 V
-    // to +1 V. Its envelope points must be emitted bottom->top (nearest to the
-    // previous low column first), otherwise rising edges zig-zag / break.
+    // to +1 V. Dense rendering must keep one continuous mean point per column
+    // (no missing segments) and emit an independent vertical min/max segment
+    // for the transition column instead of folding a connected polygon.
     sv::Channel channel;
     channel.samples.resize(10000);
     for (size_t i = 0; i < 10000; ++i) {
@@ -352,17 +353,48 @@ void testRisingEdgeTraceOrdering() {
     view.yMin = -1.2;
     view.yMax = 1.2;
     const sv::Rect plot{0.0f, 0.0f, 10.0f, 100.0f};
-    const auto trace = sv::buildTrace(channel, view, plot, 1'000'000.0, 96.0f);
+    const sv::TraceGeometry geometry =
+        sv::buildTraceGeometry(channel, view, plot, 1'000'000.0, 96.0f);
+    CHECK(geometry.polyline.size() == 10);
     bool foundEdgeColumn = false;
-    for (size_t i = 0; i + 1 < trace.size(); ++i) {
-        if (trace[i].x > 4.2f && trace[i].x < 4.8f && trace[i + 1].x > 4.2f &&
-            trace[i + 1].x < 4.8f) {
+    for (size_t i = 0; i + 1 < geometry.polyline.size(); ++i) {
+        CHECK(geometry.polyline[i + 1].x > geometry.polyline[i].x);
+        CHECK(geometry.polyline[i + 1].x - geometry.polyline[i].x < 1.5f);
+    }
+    for (size_t i = 0; i + 1 < geometry.envelopeSegments.size(); i += 2) {
+        const sv::Vec2 a = geometry.envelopeSegments[i];
+        const sv::Vec2 b = geometry.envelopeSegments[i + 1];
+        CHECK_NEAR(a.x, b.x, 1e-6);
+        if (a.x > 4.2f && a.x < 4.8f) {
             foundEdgeColumn = true;
             // Screen Y grows downwards: bottom (low voltage) comes before top.
-            CHECK(trace[i].y > trace[i + 1].y);
+            CHECK(a.y > b.y);
         }
     }
     CHECK(foundEdgeColumn);
+}
+
+void testDenseEnvelopeNoMissingColumns() {
+    // Full-swing high-frequency alternation: every column has a min/max bar
+    // and every column also has a mean point, so no horizontal gaps exist.
+    sv::Channel channel;
+    channel.samples.resize(40000);
+    for (size_t i = 0; i < channel.samples.size(); ++i) {
+        channel.samples[i] = (i & 1u) ? 1.0f : -1.0f;
+    }
+    sv::Viewport view;
+    view.xMin = 0.0;
+    view.xMax = 0.04;
+    view.yMin = -1.2;
+    view.yMax = 1.2;
+    const sv::Rect plot{0.0f, 0.0f, 40.0f, 100.0f};
+    const sv::TraceGeometry geometry =
+        sv::buildTraceGeometry(channel, view, plot, 1'000'000.0, 96.0f);
+    CHECK(geometry.polyline.size() == 40);
+    CHECK(geometry.envelopeSegments.size() == 80);
+    for (size_t i = 0; i + 1 < geometry.envelopeSegments.size(); i += 2) {
+        CHECK(geometry.envelopeSegments[i].y > geometry.envelopeSegments[i + 1].y);
+    }
 }
 
 void testMathAndSpectrum() {
@@ -533,6 +565,7 @@ int main() {
     testMeasurements();
     testTraceDecimation();
     testRisingEdgeTraceOrdering();
+    testDenseEnvelopeNoMissingColumns();
     testMathAndSpectrum();
     testTriggerAndCouplingCommands();
     testDscopeProtocol();

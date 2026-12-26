@@ -42,6 +42,8 @@ public:
     void drawLine(Vec2 a, Vec2 b, Color color, float thickness = 1.0f) override;
     void drawPolyline(const std::vector<Vec2>& points, Color color, float thickness,
                       bool closed = false) override;
+    void drawLineSegments(const std::vector<Vec2>& endpoints, Color color,
+                          float thickness = 1.0f) override;
     void drawDashedLine(Vec2 a, Vec2 b, Color color, float thickness, float dash,
                         float gap) override;
     void drawArc(Vec2 center, float radius, float startAngleRadians,

@@ -1889,21 +1889,31 @@ void App::drawWaveforms(const Layout& layout) {
         if (!channel.enabled) {
             return;
         }
-        const std::vector<Vec2> points = buildTrace(channel, view_, plot, sampleRate);
-        if (points.size() < 2) {
+        const TraceGeometry trace = buildTraceGeometry(channel, view_, plot, sampleRate);
+        if (trace.polyline.size() < 2 && trace.envelopeSegments.empty()) {
             return;
         }
+        const float columnSpacing = plot.w / std::max(1.0f, std::ceil(plot.w));
         const Color color = channel.color;
+        auto drawGeometry = [&](Color c, float thickness) {
+            const float envelopeThickness = std::max(thickness, columnSpacing + 0.25f);
+            if (trace.polyline.size() >= 2) {
+                backend_.drawPolyline(trace.polyline, c, thickness);
+            }
+            if (!trace.envelopeSegments.empty()) {
+                backend_.drawLineSegments(trace.envelopeSegments, c, envelopeThickness);
+            }
+        };
         if (selected) {
-            backend_.drawPolyline(points, color.withAlpha(0.09f), 8.0f);
-            backend_.drawPolyline(points, color.withAlpha(0.19f), 4.2f);
-            backend_.drawPolyline(points, color, 2.2f);
+            drawGeometry(color.withAlpha(0.09f), 8.0f);
+            drawGeometry(color.withAlpha(0.19f), 4.2f);
+            drawGeometry(color, 2.2f);
         } else {
             const float coreAlpha = hovered ? 1.0f : (hasSelection ? 0.84f : 0.96f);
             if (hovered) {
-                backend_.drawPolyline(points, color.withAlpha(0.11f), 6.2f);
+                drawGeometry(color.withAlpha(0.11f), 6.2f);
             }
-            backend_.drawPolyline(points, color.withAlpha(coreAlpha), hovered ? 2.0f : 1.65f);
+            drawGeometry(color.withAlpha(coreAlpha), hovered ? 2.0f : 1.65f);
         }
     };
 
@@ -2613,13 +2623,21 @@ void App::drawOverview(const Layout& layout) {
         if (!channel.enabled) {
             return;
         }
-        const std::vector<Vec2> points =
-            buildTrace(channel, overviewView, inner, capture_->sampleRate, 20.0f);
-        if (points.size() < 2) {
+        const TraceGeometry trace = buildTraceGeometry(channel, overviewView, inner,
+                                                       capture_->sampleRate, 20.0f);
+        if (trace.polyline.size() < 2 && trace.envelopeSegments.empty()) {
             return;
         }
-        backend_.drawPolyline(points, channel.color.withAlpha(selected ? 0.86f : 0.54f),
-                              selected ? 1.35f : 1.05f);
+        const float thickness = selected ? 1.35f : 1.05f;
+        const Color color = channel.color.withAlpha(selected ? 0.86f : 0.54f);
+        if (trace.polyline.size() >= 2) {
+            backend_.drawPolyline(trace.polyline, color, thickness);
+        }
+        if (!trace.envelopeSegments.empty()) {
+            const float columnSpacing = inner.w / std::max(1.0f, std::ceil(inner.w));
+            backend_.drawLineSegments(trace.envelopeSegments, color,
+                                      std::max(thickness, columnSpacing + 0.25f));
+        }
     };
     for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
         if (i != selected_) {

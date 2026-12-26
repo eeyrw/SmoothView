@@ -478,6 +478,50 @@ void SdlRenderBackend::drawPolyline(const std::vector<Vec2>& points, Color color
     submitGeometry(vertices, indices);
 }
 
+void SdlRenderBackend::drawLineSegments(const std::vector<Vec2>& endpoints, Color color,
+                                        float thickness) {
+    if (endpoints.size() < 2 || thickness <= 0.0f || color.a == 0) {
+        return;
+    }
+    const float coreHalf = thickness * 0.5f;
+    const float outerOffset = coreHalf + kFeather;
+    Color transparent = color;
+    transparent.a = 0;
+
+    const size_t segmentCount = endpoints.size() / 2;
+    std::vector<SDL_Vertex> vertices;
+    std::vector<int> indices;
+    vertices.reserve(segmentCount * 4);
+    indices.reserve(segmentCount * 18);
+    for (size_t s = 0; s < segmentCount; ++s) {
+        const Vec2 a = endpoints[s * 2];
+        const Vec2 b = endpoints[s * 2 + 1];
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float length = std::sqrt(dx * dx + dy * dy);
+        if (length <= 1e-5f) {
+            continue;
+        }
+        const float nx = -dy / length;
+        const float ny = dx / length;
+        const int base = static_cast<int>(vertices.size());
+        vertices.push_back(makeVertex(a.x - nx * outerOffset, a.y - ny * outerOffset, transparent));
+        vertices.push_back(makeVertex(a.x - nx * coreHalf, a.y - ny * coreHalf, color));
+        vertices.push_back(makeVertex(a.x + nx * coreHalf, a.y + ny * coreHalf, color));
+        vertices.push_back(makeVertex(a.x + nx * outerOffset, a.y + ny * outerOffset, transparent));
+        vertices.push_back(makeVertex(b.x - nx * outerOffset, b.y - ny * outerOffset, transparent));
+        vertices.push_back(makeVertex(b.x - nx * coreHalf, b.y - ny * coreHalf, color));
+        vertices.push_back(makeVertex(b.x + nx * coreHalf, b.y + ny * coreHalf, color));
+        vertices.push_back(makeVertex(b.x + nx * outerOffset, b.y + ny * outerOffset, transparent));
+        for (int k = 0; k < 3; ++k) {
+            indices.insert(indices.end(),
+                           {base + k, base + k + 1, base + 4 + k + 1,
+                            base + k, base + 4 + k + 1, base + 4 + k});
+        }
+    }
+    submitGeometry(vertices, indices);
+}
+
 void SdlRenderBackend::drawDashedLine(Vec2 a, Vec2 b, Color color, float thickness, float dash,
                                       float gap) {
     if (dash <= 0.0f) {

@@ -53,6 +53,13 @@ public:
     virtual void drawLine(Vec2 a, Vec2 b, Color color, float thickness = 1.0f) = 0;
     virtual void drawPolyline(const std::vector<Vec2>& points, Color color, float thickness,
                               bool closed = false) = 0;
+    /// Batched independent line segments. `endpoints` stores pairs (a, b).
+    virtual void drawLineSegments(const std::vector<Vec2>& endpoints, Color color,
+                                  float thickness = 1.0f) {
+        for (size_t i = 0; i + 1 < endpoints.size(); i += 2) {
+            drawLine(endpoints[i], endpoints[i + 1], color, thickness);
+        }
+    }
     virtual void drawDashedLine(Vec2 a, Vec2 b, Color color, float thickness, float dash,
                                 float gap) = 0;
     virtual void drawArc(Vec2 center, float radius, float startAngleRadians,

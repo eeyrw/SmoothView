@@ -116,12 +116,26 @@ struct Viewport {
 
 using TracePoint = Vec2;
 
-/// Converts a channel into a screen-space polyline.
-///
-/// When several samples fall into one pixel column, the column is reduced to
-/// its min/max envelope. When zoomed in, individual samples are emitted and
-/// connected in order. Y values are clamped just outside the plot so extreme
-/// spikes never create enormous geometry.
+struct TraceGeometry {
+    /// Continuous mean / raw-sample polyline for smooth waveform trends.
+    std::vector<Vec2> polyline;
+    /// Independent vertical min→max segments, stored as consecutive endpoint
+    /// pairs (x,minY, x,maxY). Dense columns are never connected into one
+    /// polyline, avoiding diagonals, folds and apparent gaps between columns.
+    std::vector<Vec2> envelopeSegments;
+};
+
+/// Builds a display geometry for one channel.
+/// - Sparse data: individual samples as a continuous polyline.
+/// - Dense data: a per-column mean polyline plus independent vertical min/max
+///   envelope segments for columns with significant vertical excursion.
+TraceGeometry buildTraceGeometry(const Channel& channel,
+                                 const Viewport& viewport,
+                                 const Rect& plot,
+                                 double sampleRate,
+                                 float clampMargin = 96.0f);
+
+/// Converts a channel into a screen-space polyline (mean/raw trace only).
 std::vector<TracePoint> buildTrace(const Channel& channel,
                                    const Viewport& viewport,
                                    const Rect& plot,
