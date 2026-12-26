@@ -129,6 +129,7 @@ private:
         SetTriggerSource,
         SetTriggerSlope,
         AdjustTriggerLevel,
+        AutoTriggerLevel,
         AdjustHoldoff,
         AdjustMargin
     };
@@ -255,6 +256,9 @@ private:
     const Viewport& activeView() const;
     int triggerChannelIndex() const;
     double triggerChannelOffset() const;
+    int triggerSignalChannelIndex() const;
+    double suggestedTriggerLevel() const;
+    void setTriggerLevelToSignal();
     bool triggerSourceUsable(TriggerSource source) const;
     void stepChannelVdiv(int channel, int direction);
 

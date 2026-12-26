@@ -1224,8 +1224,9 @@ void App::drawTriggerPanel(const Layout& layout) {
     const float headerY = area.y + 12.0f;
     drawCaps("TRIGGER", x + 2.0f, headerY, 8.8f, theme::textMuted, FontWeight::SemiBold,
              HAlign::Left, VAlign::Middle, 1.25f);
-    drawCaps("EDGE", x + width - 2.0f, headerY, 8.0f, theme::textFaint, FontWeight::SemiBold,
-             HAlign::Right, VAlign::Middle, 1.0f);
+    const Rect autoLevelRect{x + width - 68.0f, area.y + 2.0f, 66.0f, 20.0f};
+    drawChoiceChip(autoLevelRect, "AUTO LVL", false, Action::AutoTriggerLevel, 0,
+                   theme::accent);
 
     const float gap = 4.0f;
     const float chipH = 24.0f;
@@ -1758,6 +1759,35 @@ void App::drawTriggerOverlay(const Layout& layout) {
                           Color::fromHex(0x0A111D, 220));
         drawText(text, tx + 1.0f, ty, style);
         triggerLevelHit_ = Rect{plot.x + 1.0f, lineY - 6.0f, plot.w - 2.0f, 12.0f};
+    } else {
+        // Trigger level is outside the current Y range: keep a visible pill at
+        // the top/bottom edge; clicking it jumps the level to the signal's
+        // visible midpoint so the line can be found and dragged again.
+        const bool above = lineY < plot.y;
+        const std::string text =
+            "T " + formatFixedVoltage(request_.trigger.levelVolts, 2, true) +
+            "  \xC2\xB7  CLICK TO FIT SIGNAL";
+        const TextStyle style = mono(9.6f, color, FontWeight::SemiBold, HAlign::Left,
+                                     VAlign::Middle);
+        const float textW = backend_.measureText(text, style).x;
+        const float pillW = textW + 34.0f;
+        const float pillH = 20.0f;
+        const Rect pill{plot.x + 10.0f, above ? plot.y + 6.0f : plot.bottom() - pillH - 6.0f,
+                        pillW, pillH};
+        backend_.fillRoundedRect(pill, 3.0f, Color::fromHex(0x0A111D, 245));
+        backend_.fillRect({pill.x, pill.y, 2.5f, pill.h}, color);
+        const float arrowY = pill.centerY();
+        if (above) {
+            backend_.fillTriangle({pill.x + 9.0f, arrowY - 3.5f},
+                                  {pill.x + 19.0f, arrowY - 3.5f},
+                                  {pill.x + 14.0f, arrowY + 4.0f}, color);
+        } else {
+            backend_.fillTriangle({pill.x + 9.0f, arrowY + 3.5f},
+                                  {pill.x + 19.0f, arrowY + 3.5f},
+                                  {pill.x + 14.0f, arrowY - 4.0f}, color);
+        }
+        drawText(text, pill.x + 25.0f, pill.centerY() + 0.5f, style);
+        addTarget(Action::AutoTriggerLevel, pill);
     }
 }
 
@@ -2857,6 +2887,70 @@ double App::triggerChannelOffset() const {
     return capture_->channels[static_cast<size_t>(index)].offset;
 }
 
+int App::triggerSignalChannelIndex() const {
+    if (!capture_ || capture_->channels.empty()) {
+        return -1;
+    }
+    const int wantedHardware = request_.trigger.source == TriggerSource::Ch1 ? 1 : 0;
+    const std::string wantedName = wantedHardware == 0 ? "CH0" : "CH1";
+    for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
+        const Channel& channel = capture_->channels[static_cast<size_t>(i)];
+        if (channel.enabled && channel.name == wantedName) {
+            return i;
+        }
+    }
+    if (selected_ >= 0 && static_cast<size_t>(selected_) < capture_->channels.size() &&
+        capture_->channels[static_cast<size_t>(selected_)].enabled) {
+        return selected_;
+    }
+    for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
+        if (capture_->channels[static_cast<size_t>(i)].enabled) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+double App::suggestedTriggerLevel() const {
+    const int index = triggerSignalChannelIndex();
+    if (!capture_ || index < 0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+    if (channel.samples.empty()) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    const double duration = capture_->duration();
+    double t0 = std::clamp(view_.xMin, 0.0, duration);
+    double t1 = std::clamp(view_.xMax, 0.0, duration);
+    if (!(t1 > t0)) {
+        t0 = 0.0;
+        t1 = duration;
+    }
+    const Measurements m = measureVisible(channel, capture_->sampleRate, t0, t1);
+    if (!m.valid) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return std::clamp((m.minimum + m.maximum) * 0.5, -20.0, 20.0);
+}
+
+void App::setTriggerLevelToSignal() {
+    if (!capture_) {
+        return;
+    }
+    double level = suggestedTriggerLevel();
+    if (!std::isfinite(level)) {
+        const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
+        level = view_.voltageAtY(plot.centerY(), plot) - triggerChannelOffset();
+    }
+    level = std::clamp(level, -20.0, 20.0);
+    if (std::abs(level - request_.trigger.levelVolts) <= 1e-12) {
+        return;
+    }
+    request_.trigger.levelVolts = level;
+    markConfigChanged(true);
+}
+
 bool App::triggerSourceUsable(TriggerSource source) const {
     const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
     return triggerSourceMatchesChannels(source, mask);
@@ -3220,6 +3314,10 @@ void App::autoSet() {
     CaptureRequest next = request_;
     next.sampleRateHz = plan.sampleRateHz;
     next.samplesPerChannel = plan.samplesPerChannel;
+    const double triggerLevel = suggestedTriggerLevel();
+    if (std::isfinite(triggerLevel)) {
+        next.trigger.levelVolts = triggerLevel;
+    }
 
     // Vertical auto range for each enabled hardware channel: pick the most
     // sensitive V/div that keeps the full swing with margin, and move the
@@ -3870,6 +3968,9 @@ void App::activateTarget(const HitTarget& target) {
         }
         break;
     }
+    case Action::AutoTriggerLevel:
+        setTriggerLevelToSignal();
+        break;
     case Action::AdjustHoldoff: {
         const int64_t delta = static_cast<int64_t>(target.channel) * 100'000LL; // 100 us steps
         const uint64_t next = static_cast<uint64_t>(std::clamp<int64_t>(

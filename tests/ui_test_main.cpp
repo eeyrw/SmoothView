@@ -396,7 +396,7 @@ void testPanAndReset() {
     const ScenarioResult baseline = runScenario("tmp_baseline", {});
     const sv::Rect plot = baseline.state.plot;
     const sv::Viewport baseView = baseline.state.view;
-    const float startX = plot.x + 120.0f;
+    const float startX = plot.x + 650.0f;
     const float startY = plot.y + 8.0f; // empty space above all traces
     const float dx = -90.0f;
     const float dy = 25.0f;
@@ -660,6 +660,39 @@ void testVdivControlsAndTimebaseLimit() {
         CHECK_NEAR(r.state.view.spanX(), 0.008192 * std::pow(0.86, 4.0), 1e-6);
         CHECK_NEAR(r.state.rulerCenterVoltages[1],
                    (expectedYMin + expectedYMax) * 0.5 - expectedOffset, 0.03);
+    }
+
+    // Trigger line far outside the view: the edge pill is clickable and moves
+    // the level onto the visible signal midpoint (hundreds of mV here).
+    for (const bool usePanelButton : {false, true}) {
+        auto fake = std::make_shared<FakeExternalSource>();
+        auto small = fake->makeCapture();
+        for (sv::Channel& channel : small->channels) {
+            if (channel.name == "CH0") {
+                for (float& v : channel.samples) {
+                    v *= 0.1f; // 0 .. 0.2 V signal, midpoint 0.1 V
+                }
+            }
+        }
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = small;
+        options.captureRequest.trigger.source = sv::TriggerSource::Ch0;
+        options.captureRequest.trigger.levelVolts = 1.5;
+        options.screenshotFrames = 4;
+        if (usePanelButton) {
+            click(options.scheduledInputs, 1, 257.0f, 318.0f); // TRIGGER AUTO LVL
+        } else {
+            click(options.scheduledInputs, 1, 378.0f, 133.0f); // out-of-view pill
+        }
+        const ScenarioResult r =
+            runScenario(usePanelButton ? "45_trigger_auto_lvl_panel"
+                                       : "44_trigger_out_of_view_fit",
+                        std::move(options));
+        CHECK_NEAR(r.state.request.trigger.levelVolts, 0.1, 0.02);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK_NEAR(applied.trigger.levelVolts, 0.1, 0.02);
+        CHECK(fake->acquireCount.load() >= 1);
     }
 }
 
@@ -977,6 +1010,8 @@ void testFeatureControlsAndFft() {
         CHECK(applied.samplesPerChannel == 400'384ULL);
         CHECK(applied.channels[0].vdivMv == 500);
         CHECK(applied.channels[0].offsetCode == 175);
+        CHECK_NEAR(r.state.request.trigger.levelVolts, 1.0, 0.02);
+        CHECK_NEAR(applied.trigger.levelVolts, 1.0, 0.02);
         CHECK_NEAR(r.state.sampleRate, 100'000'000.0, 1.0);
         CHECK(r.state.captureId == 3001);
         CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
