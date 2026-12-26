@@ -35,9 +35,11 @@ float readableFontSize(float size) {
     return size;
 }
 
-constexpr uint64_t kAutoTimebaseDebounceNs = 120'000'000ULL;
-// Keep surrounding context around the visible window so the overview minimap
-// still has a smaller, draggable viewport after a smart-timebase recapture.
+constexpr uint64_t kAutoTimebaseDebounceNs = 80'000'000ULL;
+// Zooming in keeps surrounding context around the visible window so the
+// overview minimap still has a smaller, draggable viewport after a smart
+// timebase recapture. Zooming out captures only the visible span: extra
+// context on a long window would multiply the real hardware acquisition time.
 constexpr double kAutoTimebaseContextFactor = 2.0;
 
 struct AutoTimebasePlan {
@@ -390,6 +392,7 @@ App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
     running_ = !options_.startPaused;
     selected_ = capture_ && !capture_->channels.empty() ? 0 : -1;
     view_ = defaultView();
+    lastAutoTimebaseSpanX_ = view_.spanX();
     statsDirty_ = true;
     spectrumDirty_ = true;
     fftAutoView_ = true;
@@ -673,23 +676,25 @@ void App::update(uint64_t nowNs) {
         autoOverCount_[0] = autoOverCount_[1] = 0;
         autoDeadlineNs_ = 0;
     }
-    if (autoTimebasePending_ && nowNs >= autoTimebaseDeadlineNs_) {
-        if (dragMode_ == DragMode::None && !mouseDown_ && !isCaptureBusy()) {
-            applyAutoTimebase();
-        } else {
-            autoTimebaseDeadlineNs_ = nowNs + 50'000'000ULL;
-        }
+    if (autoTimebasePending_ && nowNs >= autoTimebaseDeadlineNs_ &&
+        dragMode_ == DragMode::None && !mouseDown_ && !isCaptureBusy()) {
+        // Wait for any in-flight frame to finish before reconfiguring, but
+        // retry on every UI tick so the new timebase is applied immediately
+        // once the worker is free (no extra polling delay).
+        applyAutoTimebase();
     }
     if (running_ && capture_) {
-        if (dragMode_ == DragMode::None && !mouseDown_) {
+        if (dragMode_ == DragMode::None && !mouseDown_ && !autoTimebasePending_) {
             if (nowNs >= nextAcquireNs_ && !isCaptureBusy()) {
                 // Back-to-back acquisition: the next frame starts immediately
                 // when the previous one is applied (hardware transfer rate is
-                // the only refresh limiter).
+                // the only refresh limiter). While a zoom debounce is pending
+                // do not start another stale-configuration frame that would
+                // block the new timebase capture.
                 requestHardwareCapture();
                 nextAcquireNs_ = nowNs;
             }
-        } else {
+        } else if (dragMode_ != DragMode::None || mouseDown_) {
             nextAcquireNs_ = nowNs + 80'000'000ULL;
         }
     } else if (forceRecapture_ && dragMode_ == DragMode::None && !mouseDown_) {
@@ -3126,8 +3131,10 @@ bool App::pollCaptureResult(uint64_t nowNs) {
                 view_.yMin = keepYMin;
                 view_.yMax = keepYMax;
                 clampView();
+                lastAutoTimebaseSpanX_ = view_.spanX();
             } else {
                 view_ = defaultView();
+                lastAutoTimebaseSpanX_ = view_.spanX();
             }
             pendingViewSpanX_ = 0.0;
             pendingAutoFit_ = false;
@@ -3678,6 +3685,10 @@ void App::applyAutoTimebase() {
     if (!(span > 0.0)) {
         return;
     }
+    const double previousSpan = lastAutoTimebaseSpanX_;
+    lastAutoTimebaseSpanX_ = span;
+    const bool zoomOut = previousSpan > 0.0 && span > previousSpan * 1.001;
+    const bool zoomIn = previousSpan > 0.0 && span < previousSpan / 1.001;
 
     // 1) Pick the highest rate that fits the current visible window into the
     //    hardware record memory.
@@ -3686,7 +3697,8 @@ void App::applyAutoTimebase() {
     const AutoTimebasePlan feasible = planAutoTimebase(span, mask);
     // 2) Keep the timebase monotonic: zooming in can raise the sample rate
     //    (more detail), while zooming out only lowers it when the longer record
-    //    no longer fits memory at the current rate.
+    //    no longer fits memory. Never upgrade the rate merely because the
+    //    existing capture context still covers the visible span.
     uint64_t currentRate = request_.sampleRateHz;
     if (!isSupportedSampleRate(currentRate)) {
         currentRate = feasible.sampleRateHz;
@@ -3694,18 +3706,23 @@ void App::applyAutoTimebase() {
     const double currentDuration = capture_ ? capture_->duration() : 0.0;
     const bool needLongerRecord = span > currentDuration * 1.005;
     uint64_t desiredRate = feasible.sampleRateHz;
-    if (needLongerRecord) {
-        desiredRate = std::min(currentRate, feasible.sampleRateHz);
-    } else {
+    if (zoomOut) {
+        desiredRate = needLongerRecord
+                          ? std::min(currentRate, feasible.sampleRateHz)
+                          : currentRate;
+    } else if (zoomIn) {
         desiredRate = std::max(currentRate, feasible.sampleRateHz);
+    } else {
+        desiredRate = needLongerRecord ? std::min(currentRate, feasible.sampleRateHz)
+                                       : std::max(currentRate, feasible.sampleRateHz);
     }
 
-    // Capture extra context around the visible window (bounded by hardware
-    // memory and the maximum complete single-capture duration). The view after
-    // recapture keeps showing only `span`, leaving a smaller overview viewport
-    // that can be dragged to pan through the context.
+    // Zooming in keeps ~2x context around the visible window for overview
+    // panning. Zooming out captures only the visible span: extra context on a
+    // long window would multiply the real hardware acquisition time.
+    const double contextFactor = zoomOut ? 1.0 : kAutoTimebaseContextFactor;
     const double captureSpan =
-        std::min(span * kAutoTimebaseContextFactor, kCaptureMaxSnapshotDurationSeconds);
+        std::min(span * contextFactor, kCaptureMaxSnapshotDurationSeconds);
     const double rawSamples = static_cast<double>(desiredRate) * captureSpan;
     uint64_t targetSamples =
         static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
@@ -4200,6 +4217,7 @@ void App::fitX() {
     view_.xMin = 0.0;
     view_.xMax = duration;
     clampView();
+    lastAutoTimebaseSpanX_ = view_.spanX();
     statsDirty_ = true;
 }
 
@@ -4254,6 +4272,7 @@ void App::resetView() {
         return;
     }
     view_ = defaultView();
+    lastAutoTimebaseSpanX_ = view_.spanX();
     statsDirty_ = true;
 }
 

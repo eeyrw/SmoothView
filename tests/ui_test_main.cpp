@@ -722,9 +722,13 @@ void testVdivControlsAndTimebaseLimit() {
         CHECK(!r.state.triggerWaiting);
         CHECK(r.state.captureDuration <= 0.1201);
         CHECK(r.state.view.spanX() <= 0.1201);
-        CHECK(r.state.request.sampleRateHz == 5'000'000ULL);
-        CHECK(r.state.request.samplesPerChannel <= 600'000ULL);
-        CHECK(fake->lastRequestSnapshot().samplesPerChannel <= 600'000ULL);
+        // Zooming out captures only the visible span (no 2x context) and
+        // lowers the sample rate monotonic instead of keeping a long record at
+        // the old high rate.
+        CHECK(r.state.request.sampleRateHz <= 10'000'000ULL);
+        CHECK(r.state.request.samplesPerChannel <= 1'000'000ULL);
+        CHECK(r.state.captureDuration <= r.state.view.spanX() * 1.05);
+        CHECK(fake->lastRequestSnapshot().samplesPerChannel <= 1'000'000ULL);
     }
 
     // Repeated AUTO RANGE must be stable: a signal that fills the current

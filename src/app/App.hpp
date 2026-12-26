@@ -343,6 +343,7 @@ private:
     uint16_t lastAutoVdivMv_[2] = {0, 0};
     bool autoTimebasePending_ = false;
     uint64_t autoTimebaseDeadlineNs_ = 0;
+    double lastAutoTimebaseSpanX_ = 0.0;
 
     // Asynchronous hardware capture. The worker thread is the only thread that
     // calls captureSource_->acquire() once the UI loop has started; results are
