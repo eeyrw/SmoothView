@@ -530,47 +530,46 @@ void testVoltageRulersAndAcCoupling() {
 }
 
 void testVdivControlsAndTimebaseLimit() {
-    // Top-bar V/div control: CH0 default 1 V/div -> '+' selects 2 V/div.
+    // Per-channel V/div stepper on the CH0 card: 1 V/div -> '+' selects 2 V/div.
     {
         auto fake = std::make_shared<FakeExternalSource>();
         sv::AppOptions options;
         options.captureSource = fake;
         options.initialCapture = fake->makeCapture();
         options.screenshotFrames = 4;
-        click(options.scheduledInputs, 1, 961.0f, 29.0f); // V/DIV +
+        click(options.scheduledInputs, 1, 280.0f, 125.0f); // CH0 card V/div +
         const ScenarioResult r = runScenario("39_manual_vdiv", std::move(options));
         CHECK(r.state.request.channels[0].vdivMv == 2000);
+        CHECK(r.state.request.channels[1].vdivMv == 1000);
         CHECK(r.state.request.vdivMv == 2000);
         const sv::CaptureRequest applied = fake->lastRequestSnapshot();
         CHECK(applied.channels[0].vdivMv == 2000);
         CHECK(fake->acquireCount.load() >= 1);
     }
 
-    // Selecting CH1 makes the top-bar control operate on channel 1 only.
+    // Each channel owns its V/div stepper; changing CH1 leaves CH0 untouched.
     {
         auto fake = std::make_shared<FakeExternalSource>();
         sv::AppOptions options;
         options.captureSource = fake;
         options.initialCapture = fake->makeCapture();
         options.screenshotFrames = 4;
-        click(options.scheduledInputs, 1, 150.0f, 223.0f); // select CH1 row
-        click(options.scheduledInputs, 2, 857.0f, 29.0f);  // V/DIV -
+        click(options.scheduledInputs, 1, 168.0f, 207.0f); // CH1 card V/div -
         const ScenarioResult r = runScenario("40_ch1_manual_vdiv", std::move(options));
-        CHECK(r.state.selected == 1);
         CHECK(r.state.request.channels[1].vdivMv == 500);
         CHECK(r.state.request.channels[0].vdivMv != 500);
         const sv::CaptureRequest applied = fake->lastRequestSnapshot();
         CHECK(applied.channels[1].vdivMv == 500);
     }
 
-    // Top-bar AUTO shortcut updates both channel acquisition gears.
+    // Sidebar AUTO RANGE updates both channel acquisition gears.
     {
         auto fake = std::make_shared<FakeExternalSource>();
         sv::AppOptions options;
         options.captureSource = fake;
         options.initialCapture = fake->makeCapture();
         options.screenshotFrames = 4;
-        click(options.scheduledInputs, 1, 998.0f, 29.0f); // V/DIV AUTO
+        click(options.scheduledInputs, 1, 248.0f, 79.0f); // sidebar AUTO RANGE
         const ScenarioResult r = runScenario("41_vdiv_auto", std::move(options));
         CHECK(r.state.request.channels[0].vdivMv == 500);
         CHECK(r.state.request.channels[1].vdivMv == 50);
@@ -608,6 +607,59 @@ void testVdivControlsAndTimebaseLimit() {
         CHECK(r.state.request.sampleRateHz == 5'000'000ULL);
         CHECK(r.state.request.samplesPerChannel <= 600'000ULL);
         CHECK(fake->lastRequestSnapshot().samplesPerChannel <= 600'000ULL);
+    }
+
+    // Adjusting CH1's right-hand ruler (display offset) and zooming Y, then
+    // zooming time to trigger smart-timebase recapture, must keep the offset,
+    // ruler position and Y zoom instead of resetting them.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 10;
+        options.screenshotDelayMs = 700;
+        const float rulerX = 1358.0f + 91.5f; // CH1 ruler column (two channels)
+        const float zoomAx = 328.0f + 500.0f;
+        const float zoomAy = 118.0f + 300.0f;
+        const float dragDy = 60.0f;
+        options.scheduledInputs = {
+            {1, mouseMotion(rulerX, 400.0f)},
+            {1, mouseButton(true, rulerX, 400.0f)},
+            {1, mouseMotion(rulerX, 400.0f + dragDy * 0.5f)},
+            {1, mouseMotion(rulerX, 400.0f + dragDy)},
+            {2, mouseButton(false, rulerX, 400.0f + dragDy)},
+            {2, keyEvent(SDLK_LSHIFT, true)},
+            {2, mouseMotion(zoomAx, zoomAy)},
+            {2, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, keyEvent(SDLK_LSHIFT, false)},
+            {2, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, mouseWheel(zoomAx, zoomAy, 1.0f)},
+            {2, mouseWheel(zoomAx, zoomAy, 1.0f)},
+        };
+        const ScenarioResult r =
+            runScenario("43_smart_timebase_preserves_y_ruler", std::move(options));
+        const double baseSpanY = 2.4;
+        const double baseYMin = -0.2;
+        const double baseYMax = 2.2;
+        const double expectedOffset = -static_cast<double>(dragDy) * baseSpanY / 668.0;
+        const double anchorVoltage =
+            baseYMax - static_cast<double>(zoomAy - 118.0f) / 668.0 * baseSpanY;
+        const double ratioY = std::pow(0.86, 2.0);
+        const double expectedSpanY = baseSpanY * ratioY;
+        const double expectedYMin =
+            anchorVoltage - (anchorVoltage - baseYMin) * ratioY;
+        const double expectedYMax = expectedYMin + expectedSpanY;
+        CHECK(r.state.captureId == 3001);
+        CHECK_NEAR(r.state.channelOffsets[1], expectedOffset, 0.02);
+        CHECK_NEAR(r.state.view.spanY(), expectedSpanY, 1e-6);
+        CHECK_NEAR(r.state.view.yMin, expectedYMin, 1e-6);
+        CHECK_NEAR(r.state.view.yMax, expectedYMax, 1e-6);
+        CHECK_NEAR(r.state.view.spanX(), 0.008192 * std::pow(0.86, 4.0), 1e-6);
+        CHECK_NEAR(r.state.rulerCenterVoltages[1],
+                   (expectedYMin + expectedYMax) * 0.5 - expectedOffset, 0.03);
     }
 }
 

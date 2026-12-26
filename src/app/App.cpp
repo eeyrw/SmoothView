@@ -332,6 +332,14 @@ App::App(RenderBackend& backend, SDL_Window* window, AppOptions options)
         throw std::runtime_error("SmoothView requires a capture source");
     }
     request_ = options_.captureRequest;
+    if (request_.vdivMv == 0) {
+        request_.vdivMv = 1000;
+    }
+    for (ChannelSettings& channel : request_.channels) {
+        if (channel.vdivMv == 0) {
+            channel.vdivMv = request_.vdivMv;
+        }
+    }
     capture_ = options_.initialCapture;
     if (!capture_) {
         std::string error;
@@ -930,61 +938,6 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     const Rect runRect{w - 20.0f - 88.0f, cy - 15.0f, 88.0f, 30.0f};
     const Rect singleRect{runRect.x - 8.0f - 82.0f, cy - 15.0f, 82.0f, 30.0f};
 
-    // Current hardware acquisition V/div for the selected channel, with manual
-    // stepping and an explicit AUTO range shortcut.
-    const int gearChannel = selectedHardwareChannel();
-    if (gearChannel >= 0) {
-        const float groupX = ch1Chip.right() + 20.0f;
-        const float rightLimit = singleRect.x - 12.0f;
-        const float available = rightLimit - groupX;
-        if (available >= 190.0f) {
-            Color channelColor = gearChannel == 0 ? Color::fromHex(0x4DD9FF)
-                                                  : Color::fromHex(0xFFB454);
-            const std::string channelName = gearChannel == 0 ? "CH0" : "CH1";
-            if (capture_) {
-                for (const Channel& channel : capture_->channels) {
-                    if (channel.name == channelName) {
-                        channelColor = channel.color;
-                        break;
-                    }
-                }
-            }
-            uint16_t vdivMv = request_.channels[gearChannel].vdivMv;
-            if (vdivMv == 0) {
-                vdivMv = request_.vdivMv ? request_.vdivMv : 1000;
-            }
-            bool canDown = false;
-            bool canUp = false;
-            for (uint16_t choice : kCaptureVdivChoicesMv) {
-                if (choice < vdivMv) {
-                    canDown = true;
-                } else if (choice > vdivMv) {
-                    canUp = true;
-                }
-            }
-
-            drawCaps("V/DIV", groupX, cy + 0.5f, 8.2f, theme::textMuted, FontWeight::SemiBold,
-                     HAlign::Left, VAlign::Middle, 1.0f);
-            drawCaps(channelName, groupX + 38.0f, cy + 0.5f, 8.6f, channelColor,
-                     FontWeight::Bold, HAlign::Left, VAlign::Middle, 0.9f);
-            const Rect minusRect{groupX + 66.0f, cy - 11.0f, 22.0f, 22.0f};
-            const Rect valueRect{groupX + 92.0f, cy - 11.0f, 74.0f, 22.0f};
-            const Rect plusRect{groupX + 170.0f, cy - 11.0f, 22.0f, 22.0f};
-            drawChoiceChip(minusRect, "-", false, Action::VdivDown, gearChannel, channelColor,
-                           canDown);
-            backend_.fillRoundedRect(valueRect, 3.0f, theme::button);
-            drawText(formatHardwareVdiv(vdivMv), valueRect.centerX(), cy + 0.5f,
-                     mono(9.0f, theme::text, FontWeight::SemiBold, HAlign::Center,
-                          VAlign::Middle));
-            drawChoiceChip(plusRect, "+", false, Action::VdivUp, gearChannel, channelColor,
-                           canUp);
-            if (available >= 238.0f) {
-                const Rect autoGearRect{groupX + 196.0f, cy - 11.0f, 44.0f, 22.0f};
-                drawChoiceChip(autoGearRect, "AUTO", false, Action::AutoSet, 0, theme::accent);
-            }
-        }
-    }
-
     {
         const ButtonVisual visual = buttonVisual(singleRect, Action::SingleShot);
         const Color fill = visual.pressed ? theme::buttonPressed
@@ -1059,10 +1012,12 @@ void App::drawSidebar(const Layout& layout) {
 
     drawCaps("CHANNELS", x, layout.sidebar.y + 21.0f, 9.4f, theme::textMuted,
              FontWeight::SemiBold, HAlign::Left, VAlign::Middle, 1.35f);
+    const Rect autoRangeRect{right - 88.0f, layout.sidebar.y + 10.0f, 88.0f, 22.0f};
     const std::string countText = std::to_string(enabledCount) + " / " +
                                   std::to_string(capture_->channels.size()) + " VISIBLE";
-    drawCaps(countText, right, layout.sidebar.y + 21.0f, 8.6f, theme::textFaint,
+    drawCaps(countText, autoRangeRect.x - 8.0f, layout.sidebar.y + 21.0f, 8.6f, theme::textFaint,
              FontWeight::SemiBold, HAlign::Right, VAlign::Middle, 1.0f);
+    drawTextButton(autoRangeRect, "AUTO RANGE", Action::AutoSet, true);
     backend_.fillRect({layout.sidebar.x, layout.sidebar.y + 41.0f, layout.sidebar.w, 1.0f},
                       theme::borderSoft);
 
@@ -1132,16 +1087,75 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
     // Thin channel color swatch.
     backend_.fillRect({row.x + 48.0f, titleCy - 10.0f, 2.5f, 20.0f}, channelColor);
 
-    // Name and descriptor
+    // Name
     const float titleX = row.x + 60.0f;
     const TextStyle titleStyle = sans(14.6f, enabled ? theme::text : theme::textMuted,
                                       FontWeight::SemiBold, HAlign::Left, VAlign::Middle);
     const std::string& name = channel.name;
     drawText(name, titleX, titleCy, titleStyle);
     const float nameW = backend_.measureText(name, titleStyle).x;
-    drawText(channel.subtitle, titleX + nameW + 8.0f, titleCy + 0.5f,
-             sans(10.1f, enabled ? theme::textMuted : alpha(theme::textFaint, 0.8f),
-                  FontWeight::Regular, HAlign::Left, VAlign::Middle));
+
+    const int hardwareChannel = channel.name == "CH0" ? 0
+                                : (channel.name == "CH1" ? 1 : -1);
+    if (hardwareChannel >= 0) {
+        // Per-channel hardware acquisition gear. The stepper lives directly on
+        // the channel row so its relationship to that channel is obvious.
+        const float controlStart = row.right() - 16.0f - 136.0f;
+        const TextStyle subStyle = sans(10.1f, enabled ? theme::textMuted : alpha(theme::textFaint, 0.8f),
+                                        FontWeight::Regular, HAlign::Left, VAlign::Middle);
+        const float subtitleX = titleX + nameW + 8.0f;
+        if (!channel.subtitle.empty()) {
+            const float subtitleW = backend_.measureText(channel.subtitle, subStyle).x;
+            if (subtitleX + subtitleW <= controlStart - 8.0f) {
+                drawText(channel.subtitle, subtitleX, titleCy + 0.5f, subStyle);
+            }
+        }
+
+        uint16_t vdivMv = request_.channels[hardwareChannel].vdivMv;
+        if (vdivMv == 0) {
+            vdivMv = request_.vdivMv ? request_.vdivMv : 1000;
+        }
+        bool canDown = false;
+        bool canUp = false;
+        for (uint16_t choice : kCaptureVdivChoicesMv) {
+            if (choice < vdivMv) {
+                canDown = true;
+            } else if (choice > vdivMv) {
+                canUp = true;
+            }
+        }
+        const Rect minusRect{controlStart, titleCy - 12.0f, 24.0f, 24.0f};
+        const Rect valueRect{controlStart + 28.0f, titleCy - 12.0f, 80.0f, 24.0f};
+        const Rect plusRect{controlStart + 112.0f, titleCy - 12.0f, 24.0f, 24.0f};
+        auto drawStepButton = [&](const Rect& rect, const char* label, Action action,
+                                  bool stepEnabled) {
+            const ButtonVisual visual = buttonVisual(rect, action, hardwareChannel);
+            const Color fill = !stepEnabled
+                                   ? theme::button
+                                   : (visual.pressed
+                                          ? theme::buttonPressed
+                                          : (visual.hovered ? theme::buttonHover : theme::button));
+            const Color ink = !stepEnabled
+                                  ? theme::textFaint
+                                  : (visual.hovered ? theme::text : theme::textSecondary);
+            backend_.fillRoundedRect(rect, 3.0f, fill);
+            drawText(label, rect.centerX(), rect.centerY() + 0.2f,
+                     sans(14.0f, ink, FontWeight::Bold, HAlign::Center, VAlign::Middle));
+            if (stepEnabled) {
+                addTarget(action, rect, hardwareChannel);
+            }
+        };
+        drawStepButton(minusRect, "-", Action::VdivDown, canDown);
+        backend_.fillRoundedRect(valueRect, 3.0f, theme::button);
+        drawText(formatHardwareVdiv(vdivMv), valueRect.centerX(), titleCy + 0.5f,
+                 mono(9.2f, enabled ? theme::text : theme::textMuted, FontWeight::SemiBold,
+                      HAlign::Center, VAlign::Middle));
+        drawStepButton(plusRect, "+", Action::VdivUp, canUp);
+    } else {
+        drawText(channel.subtitle, titleX + nameW + 8.0f, titleCy + 0.5f,
+                 sans(10.1f, enabled ? theme::textMuted : alpha(theme::textFaint, 0.8f),
+                      FontWeight::Regular, HAlign::Left, VAlign::Middle));
+    }
 
     // Offset line
     drawCaps("OFFSET", titleX, bottomCy, 8.2f, theme::textFaint, FontWeight::SemiBold,
@@ -1152,8 +1166,6 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
              mono(10.6f, enabled ? theme::textSecondary : theme::textFaint, FontWeight::Medium,
                   HAlign::Left, VAlign::Middle));
 
-    const int hardwareChannel = channel.name == "CH0" ? 0
-                                : (channel.name == "CH1" ? 1 : -1);
     if (hardwareChannel >= 0) {
         // Hardware coupling selector: DC / AC. Dragging the channel row still
         // changes display offset; the chip is a separate hit target. Map by
@@ -2675,18 +2687,27 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             forceRecapture_ = false;
         }
         if (pendingAutoFit_ && readyVersion >= pendingAutoFitVersion_) {
-            view_ = defaultView();
-            if (pendingViewSpanX_ > 0.0 &&
-                pendingViewSpanVersion_ <= readyVersion) {
+            const bool smartTimebaseRecapture =
+                pendingViewSpanX_ > 0.0 && pendingViewSpanVersion_ <= readyVersion;
+            if (smartTimebaseRecapture) {
+                // Smart-timebase recapture only changes the horizontal
+                // acquisition window. Preserve the user's Y zoom/pan and
+                // channel rulers/offsets instead of resetting the whole view.
                 const double duration = std::max(capture_->duration(), 1e-12);
                 const double span = std::min(pendingViewSpanX_, duration);
                 const double pct = static_cast<double>(
                                        std::clamp(request_.trigger.positionPercent, 1, 99)) /
                                    100.0;
                 const double triggerTime = duration * pct;
+                const double keepYMin = view_.yMin;
+                const double keepYMax = view_.yMax;
                 view_.xMin = triggerTime - pct * span;
                 view_.xMax = view_.xMin + span;
+                view_.yMin = keepYMin;
+                view_.yMax = keepYMax;
                 clampView();
+            } else {
+                view_ = defaultView();
             }
             pendingViewSpanX_ = 0.0;
             pendingAutoFit_ = false;
@@ -2839,38 +2860,6 @@ double App::triggerChannelOffset() const {
 bool App::triggerSourceUsable(TriggerSource source) const {
     const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
     return triggerSourceMatchesChannels(source, mask);
-}
-
-int App::selectedHardwareChannel() const {
-    if (capture_ && selected_ >= 0 &&
-        static_cast<size_t>(selected_) < capture_->channels.size()) {
-        const std::string& name = capture_->channels[static_cast<size_t>(selected_)].name;
-        if (name == "CH0") {
-            return 0;
-        }
-        if (name == "CH1") {
-            return 1;
-        }
-    }
-    if (capture_) {
-        for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
-            const Channel& channel = capture_->channels[static_cast<size_t>(i)];
-            if (!channel.enabled) {
-                continue;
-            }
-            if (channel.name == "CH0") {
-                return 0;
-            }
-            if (channel.name == "CH1") {
-                return 1;
-            }
-        }
-    }
-    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
-    if ((mask & 0x01u) != 0) {
-        return 0;
-    }
-    return (mask & 0x02u) != 0 ? 1 : -1;
 }
 
 void App::stepChannelVdiv(int channel, int direction) {
