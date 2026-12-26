@@ -86,6 +86,28 @@ uint16_t readLe16(const uint8_t* p) {
                                  (static_cast<uint16_t>(p[1]) << 8));
 }
 
+bool sameTriggerSettings(const TriggerSettings& a, const TriggerSettings& b) {
+    return a.source == b.source && a.falling == b.falling &&
+           a.levelVolts == b.levelVolts && a.positionPercent == b.positionPercent &&
+           a.margin == b.margin && a.holdoffNs == b.holdoffNs;
+}
+
+bool sameRequest(const CaptureRequest& a, const CaptureRequest& b) {
+    if (a.vdivMv != b.vdivMv || a.sampleRateHz != b.sampleRateHz ||
+        a.samplesPerChannel != b.samplesPerChannel || a.channelMask != b.channelMask ||
+        !sameTriggerSettings(a.trigger, b.trigger)) {
+        return false;
+    }
+    for (int ch = 0; ch < 2; ++ch) {
+        if (a.channels[ch].acCoupling != b.channels[ch].acCoupling ||
+            a.channels[ch].vdivMv != b.channels[ch].vdivMv ||
+            a.channels[ch].offsetCode != b.channels[ch].offsetCode) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 struct DscopeSource::Impl {
@@ -102,6 +124,10 @@ struct DscopeSource::Impl {
     uint16_t currentVdiv[kChannels] = {1000, 1000};
     uint16_t currentOffset[kChannels] = {kDefaultOffset, kDefaultOffset};
     uint32_t captureCounter = 2000;
+    bool hasAppliedConfig = false;
+    CaptureRequest appliedConfig{};
+    bool acSettlingNeeded = false;
+    uint32_t currentTriggerHpos = 0;
     std::array<std::array<FrontendConfig, kVdivCount>, kChannels> frontend{};
     std::array<ChannelCalibration, kChannels> calibration{};
 
@@ -479,6 +505,8 @@ struct DscopeSource::Impl {
                            static_cast<double>(enabledChannels);
         bufferSize = static_cast<size_t>(alignUp(
             actualSamples * static_cast<uint64_t>(enabledChannels) + kUsb2HeaderSize, 512));
+        currentTriggerHpos = computeTriggerHpos(
+            request.trigger.positionPercent, enabledChannels, limitSamples);
         return true;
     }
 
@@ -494,11 +522,21 @@ struct DscopeSource::Impl {
         if (!prepareSettings(request, error)) {
             return false;
         }
-        if (!applyDigitalCalibration(error)) {
-            return false;
-        }
+        const bool sameConfig = hasAppliedConfig && sameRequest(appliedConfig, request);
+        acSettlingNeeded = false;
+
         if (!writeByte(CtlDest::Stop, 0)) {
             error = "STOP command failed";
+            return false;
+        }
+        if (sameConfig) {
+            // Fast path: mirror DSView's repeat capture. Front-end, coupling,
+            // sampling and trigger configuration persist; arm() is followed by
+            // trigger-position/Vdiv/offset refresh in acquire().
+            return true;
+        }
+
+        if (!applyDigitalCalibration(error)) {
             return false;
         }
         const uint8_t zero = 0;
@@ -526,12 +564,13 @@ struct DscopeSource::Impl {
         for (int ch = 0; ch < kChannels; ++ch) {
             // Dual channel uses 0x0E00; single channel routes the active ADC
             // path through 0x1600 (CH0) or 0x1A00 (CH1). AC clears bit 8.
-            // Re-send on every acquisition: the DSO sync/arm path resets the
-            // front-end switch to DC, and AC needs time to settle afterwards.
             const bool ac = request.channels[ch].acCoupling;
             if (!run(makeCouplingCommand(ch, ac, single, activeChannel0),
                      ac ? "AC coupling" : "DC coupling")) {
                 return false;
+            }
+            if (ac) {
+                acSettlingNeeded = true;
             }
         }
         const uint8_t en0 = (channelMask & 0x01u) ? kCh0Enable
@@ -565,12 +604,10 @@ struct DscopeSource::Impl {
         }
 
         const TriggerSettings& trigger = request.trigger;
-        const uint32_t triggerHpos = computeTriggerHpos(
-            trigger.positionPercent, enabledChannels, limitSamples);
         const uint8_t triggerCode[kChannels] = {
             triggerCodeForVoltage(trigger.levelVolts, currentVdiv[0], currentOffset[0]),
             triggerCodeForVoltage(trigger.levelVolts, currentVdiv[1], currentOffset[1])};
-        if (!run(makeTriggerPositionCommand(triggerHpos), "trigger position") ||
+        if (!run(makeTriggerPositionCommand(currentTriggerHpos), "trigger position") ||
             !run(makeTriggerSlopeCommand(trigger.falling), "trigger slope") ||
             !run(makeTriggerSourceCommand(static_cast<uint8_t>(trigger.source), 0),
                  "trigger source") ||
@@ -579,6 +616,8 @@ struct DscopeSource::Impl {
             !run(makeTriggerHoldoffCommand(trigger.holdoffNs), "trigger holdoff")) {
             return false;
         }
+        appliedConfig = request;
+        hasAppliedConfig = true;
         return true;
     }
 
@@ -658,13 +697,16 @@ struct DscopeSource::Impl {
         if (!configureDso(request, error)) {
             return nullptr;
         }
-        if (request.channels[0].acCoupling || request.channels[1].acCoupling) {
+        if (acSettlingNeeded) {
             std::this_thread::sleep_for(std::chrono::milliseconds(kAcCouplingSettleMs));
+            acSettlingNeeded = false;
         }
         if (!arm(error)) {
             return nullptr;
         }
-        // Reference driver re-sends vertical scale/offset after ARM.
+        // Reference driver re-sends trigger position and vertical settings
+        // after ARM; all other configuration persists across repeats.
+        dsoCommand(makeTriggerPositionCommand(currentTriggerHpos));
         const bool single = enabledChannels == 1;
         for (int ch = 0; ch < kChannels; ++ch) {
             const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
@@ -878,6 +920,14 @@ bool DscopeSource::open(std::string* errorOut) {
         }
     }
 
+    // Match DSView's initialization: clear CTR0 before TVALID/I2C-status reads.
+    // DSView may leave CTR0 in a special state; reading HDL version without
+    // clearing it can return garbage.
+    if (!impl_->writeI2cRegister(0x70, 0)) {
+        error = "failed to clear CTR0 before HDL check";
+        impl_.reset();
+        return false;
+    }
     uint8_t hdl[kHdlReadSize] = {};
     if (impl_->ctlRead(CtlDest::I2cStatus, 0, hdl, kHdlReadSize) != kHdlReadSize ||
         hdl[kHdlVersionAddr] != kExpectedHdlVersion) {
