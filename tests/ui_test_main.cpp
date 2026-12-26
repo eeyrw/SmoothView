@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -175,6 +176,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(requestMutex);
             lastRequest = request;
+            requestHistory.push_back(request);
             ++requestCount;
         }
         if (acquireDelayMs > 0) {
@@ -193,12 +195,20 @@ public:
             return nullptr;
         }
         lastFailureValue = sv::CaptureFailure::None;
+        if (makeCaptureForRequestOverride) {
+            return makeCaptureForRequestOverride(request);
+        }
         return makeCaptureForRequest(request);
     }
 
     sv::CaptureRequest lastRequestSnapshot() {
         std::lock_guard<std::mutex> lock(requestMutex);
         return lastRequest;
+    }
+
+    std::vector<sv::CaptureRequest> requestHistorySnapshot() {
+        std::lock_guard<std::mutex> lock(requestMutex);
+        return requestHistory;
     }
 
     sv::CaptureFailure lastFailure() const override { return lastFailureValue; }
@@ -212,9 +222,12 @@ public:
     int triggerTimeoutsRemaining = 0;
     sv::CaptureFailure lastFailureValue = sv::CaptureFailure::None;
     int acquireDelayMs = 0;
+    std::function<std::shared_ptr<sv::Capture>(const sv::CaptureRequest&)>
+        makeCaptureForRequestOverride;
     uint64_t nextId = 3000;
     std::mutex requestMutex;
     sv::CaptureRequest lastRequest;
+    std::vector<sv::CaptureRequest> requestHistory;
     int requestCount = 0;
 };
 
@@ -582,20 +595,105 @@ void testVdivControlsAndTimebaseLimit() {
         CHECK(applied.channels[1].vdivMv == 500);
     }
 
-    // Sidebar AUTO RANGE updates both channel acquisition gears.
+    // Sidebar AUTO RANGE updates both channel acquisition gears through the
+    // closed-loop state machine (one gear step per applied capture).
     {
         auto fake = std::make_shared<FakeExternalSource>();
         sv::AppOptions options;
         options.captureSource = fake;
         options.initialCapture = fake->makeCapture();
-        options.screenshotFrames = 4;
+        options.screenshotFrames = 8;
+        options.screenshotDelayMs = 350;
         click(options.scheduledInputs, 1, 248.0f, 79.0f); // sidebar AUTO RANGE
         const ScenarioResult r = runScenario("41_vdiv_auto", std::move(options));
         CHECK(r.state.request.channels[0].vdivMv == 500);
         CHECK(r.state.request.channels[1].vdivMv == 50);
+        CHECK(!r.state.autoActive);
+        CHECK(r.state.autoSteps >= 3);
         const sv::CaptureRequest applied = fake->lastRequestSnapshot();
         CHECK(applied.channels[0].vdivMv == 500);
         CHECK(applied.channels[1].vdivMv == 50);
+    }
+
+    // Closed-loop Auto: proves intermediate frames are stepped one gear /
+    // one timebase step at a time, trigger returns to AUTO, and hardware
+    // raw over-range metadata forces a coarser gear.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.captureRequest.trigger.source = sv::TriggerSource::Ch0;
+        options.screenshotFrames = 12;
+        options.screenshotDelayMs = 450;
+        click(options.scheduledInputs, 1, 1211.0f, 94.0f); // AUTO header button
+        const ScenarioResult r = runScenario("51_auto_closed_loop", std::move(options));
+        CHECK(!r.state.autoActive);
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Auto);
+        CHECK(r.state.request.sampleRateHz == 100'000'000ULL);
+        CHECK(r.state.request.samplesPerChannel == 204'800ULL);
+        CHECK(r.state.request.channels[0].vdivMv == 500);
+        CHECK(r.state.request.channels[1].vdivMv == 50);
+        CHECK(r.state.autoSteps >= 4);
+        const auto history = fake->requestHistorySnapshot();
+        CHECK(history.size() >= 4);
+        if (history.size() >= 4) {
+            // H: 409600 -> 204800 points; CH1 vertical: 500 -> 200 -> ... -> 50.
+            CHECK(history[0].sampleRateHz == 100'000'000ULL);
+            CHECK(history[0].samplesPerChannel == 409'600ULL);
+            CHECK(history[0].channels[1].vdivMv == 500);
+            CHECK(history[1].samplesPerChannel == 204'800ULL);
+            CHECK(history[1].channels[1].vdivMv == 200);
+            CHECK(history.back().samplesPerChannel == 204'800ULL);
+            CHECK(history.back().channels[1].vdivMv == 50);
+        }
+    }
+
+    // Hardware status-block raw over-range forces Auto to pick a coarser
+    // gear even when the software sample span would fit a finer one.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        auto clipped = fake->makeCapture();
+        clipped->channels[0].hardwareValid = true;
+        clipped->channels[0].hardwareMinRaw = 2;
+        clipped->channels[0].hardwareMaxRaw = 250;
+        auto counter = std::make_shared<std::atomic<uint64_t>>(6000);
+        fake->makeCaptureForRequestOverride =
+            [clipped, counter](const sv::CaptureRequest& request) {
+                auto capture = std::make_shared<sv::Capture>(*clipped);
+                capture->id = counter->fetch_add(1);
+                capture->sampleRate = static_cast<double>(request.sampleRateHz);
+                return capture;
+            };
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = clipped;
+        options.captureRequest.channels[0].vdivMv = 100;
+        options.captureRequest.channels[1].vdivMv = 100;
+        options.screenshotFrames = 8;
+        options.screenshotDelayMs = 350;
+        click(options.scheduledInputs, 1, 248.0f, 79.0f); // sidebar AUTO RANGE
+        const ScenarioResult r = runScenario("52_auto_hardware_range", std::move(options));
+        CHECK(!r.state.autoActive);
+        CHECK(r.state.request.channels[0].vdivMv >= 200);
+    }
+
+    // Manual control cancels an in-flight closed-loop Auto pass and the user's
+    // chosen gear wins (already queued Auto frames do not fight back).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->acquireDelayMs = 80;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 3;
+        options.screenshotDelayMs = 400;
+        click(options.scheduledInputs, 1, 1211.0f, 94.0f); // AUTO header button
+        click(options.scheduledInputs, 2, 280.0f, 125.0f); // CH0 V/div + during Auto
+        const ScenarioResult r = runScenario("53_auto_cancel_manual", std::move(options));
+        CHECK(!r.state.autoActive);
+        CHECK(r.state.request.channels[0].vdivMv == 1000);
+        CHECK(fake->lastRequestSnapshot().channels[0].vdivMv == 1000);
     }
 
     // Repeated zoom-out must stay inside the hardware's complete-snapshot
@@ -1125,34 +1223,38 @@ void testFeatureControlsAndFft() {
         CHECK(fake->acquireCount.load() >= 1);
     }
 
-    // AUTO: hardware timebase + vertical range. The 2 kHz / 2 Vpp fake signal
-    // should choose 8 cycles -> 100 MSa/s / ~400 kpts, 500 mV/div for CH0 and
-    // a centred offset code; CH1 (0.1 V flat) gets 50 mV/div.
+    // AUTO: closed-loop hardware timebase + vertical range. The 2 kHz / 2 Vpp
+    // fake signal converges to 4.1 periods -> 100 MSa/s / 204.8 kpts, 500
+    // mV/div for CH0 and a centred offset code; CH1 (0.1 V flat) gets
+    // 50 mV/div via one-gear-per-frame steps.
     {
         auto fake = std::make_shared<FakeExternalSource>();
         sv::AppOptions options;
         options.captureSource = fake;
         options.initialCapture = fake->makeCapture();
-        options.screenshotFrames = 4;
+        options.screenshotFrames = 12;
+        options.screenshotDelayMs = 450;
         click(options.scheduledInputs, 1, 1211.0f, 94.0f); // AUTO header button
         const ScenarioResult r = runScenario("24_auto_range", std::move(options));
+        CHECK(!r.state.autoActive);
+        CHECK(r.state.autoSteps >= 4);
         CHECK(r.state.request.sampleRateHz == 100'000'000ULL);
-        CHECK(r.state.request.samplesPerChannel == 400'384ULL);
+        CHECK(r.state.request.samplesPerChannel == 204'800ULL);
         CHECK(r.state.request.channels[0].vdivMv == 500);
         CHECK(r.state.request.channels[0].offsetCode == 175);
         CHECK(r.state.request.channels[1].vdivMv == 50);
         CHECK(r.state.request.channels[1].offsetCode == 175);
         const sv::CaptureRequest applied = fake->lastRequestSnapshot();
         CHECK(applied.sampleRateHz == 100'000'000ULL);
-        CHECK(applied.samplesPerChannel == 400'384ULL);
+        CHECK(applied.samplesPerChannel == 204'800ULL);
         CHECK(applied.channels[0].vdivMv == 500);
         CHECK(applied.channels[0].offsetCode == 175);
         CHECK_NEAR(r.state.request.trigger.levelVolts, 1.0, 0.02);
         CHECK_NEAR(applied.trigger.levelVolts, 1.0, 0.02);
         CHECK_NEAR(r.state.sampleRate, 100'000'000.0, 1.0);
-        CHECK(r.state.captureId == 3001);
+        CHECK(r.state.captureId == 3004);
         CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
-        CHECK_NEAR(r.state.view.xMax, 400384.0 / 100'000'000.0, 1e-9);
+        CHECK_NEAR(r.state.view.xMax, 204800.0 / 100'000'000.0, 1e-9);
         CHECK_NEAR(r.state.view.spanY(), 2.4, 0.05);
     }
 

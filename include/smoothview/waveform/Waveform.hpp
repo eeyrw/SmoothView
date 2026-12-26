@@ -29,6 +29,23 @@ struct Channel {
     float inputLimitHighVolts = 0.0f;
     float inputLimitLowVolts = 0.0f;
 
+    /// Hardware FPGA measurement results from the DSO status block
+    /// (`measure_valid` + per-channel min/max/cycle counters). Used by the
+    /// closed-loop Auto state machine and diagnostics.
+    bool hardwareValid = false;
+    uint8_t hardwareMinRaw = 0;
+    uint8_t hardwareMaxRaw = 0;
+    uint8_t hardwareHighLevel = 0;
+    uint8_t hardwareLowLevel = 0;
+    bool hardwareLevelValid = false;
+    bool hardwarePulseLevel = false;
+    uint32_t hardwareCycleCount = 0;
+    uint32_t hardwareCycleTotalSamples = 0;
+    uint32_t hardwareCyclePulseSamples = 0;
+    uint32_t hardwareCycleLowSamples = 0;
+    double hardwarePeriodSeconds = 0.0;
+    double hardwareCycles = 0.0;
+
     /// Sample values in volts.
     std::vector<float> samples;
 };

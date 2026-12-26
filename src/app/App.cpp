@@ -474,6 +474,10 @@ AppDebugState App::debugState() const {
     state.fftSize = spectrum_.fftSize;
     state.triggerWaiting = triggerWaiting_;
     state.sourceError = sourceError_;
+    state.autoActive = autoActive_;
+    state.autoHorizontal = autoHorizontal_;
+    state.autoVertical = autoVertical_;
+    state.autoSteps = static_cast<int>(autoStepCount_);
     state.triggerDragActive =
         dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition;
     return state;
@@ -659,6 +663,15 @@ App::Layout App::computeLayout() const {
 
 void App::update(uint64_t nowNs) {
     pollCaptureResult(nowNs);
+    if (autoActive_ && nowNs >= autoDeadlineNs_) {
+        SDL_Log("SmoothView: auto range timed out");
+        autoActive_ = false;
+        autoHorizontal_ = false;
+        autoVertical_ = false;
+        autoVerticalOver_[0] = autoVerticalOver_[1] = false;
+        autoOverCount_[0] = autoOverCount_[1] = 0;
+        autoDeadlineNs_ = 0;
+    }
     if (autoTimebasePending_ && nowNs >= autoTimebaseDeadlineNs_) {
         if (dragMode_ == DragMode::None && !mouseDown_ && !isCaptureBusy()) {
             applyAutoTimebase();
@@ -936,8 +949,9 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
     const bool activeStatus = running || hardwareBusy;
     const Color statusColor = hasSourceError ? theme::danger
                                              : (triggerWaiting ? theme::warning
-                                                               : (activeStatus ? theme::positive
-                                                                               : theme::warning));
+                                                               : ((autoActive_ || activeStatus)
+                                                                      ? theme::positive
+                                                                      : theme::warning));
     float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(nowNs - startNs_) * 0.0042f);
     if (activeStatus) {
         const float sinceCapture = static_cast<float>(nowNs - lastAcquireNs_) / 1e9f;
@@ -952,8 +966,11 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
         hasSourceError ? "HW ERROR"
                        : (triggerWaiting
                               ? "WAITING"
-                              : (hardwareBusy && !running ? "ACQUIRING"
-                                                          : (running ? "RUNNING" : "STOPPED")));
+                              : (autoActive_
+                                     ? "AUTO"
+                                     : (hardwareBusy && !running ? "ACQUIRING"
+                                                                 : (running ? "RUNNING"
+                                                                            : "STOPPED"))));
     drawCaps(statusLabel, 201.0f, cy + 0.5f, 9.2f, statusColor, FontWeight::Bold, HAlign::Left,
              VAlign::Middle, 1.05f);
 
@@ -2675,6 +2692,11 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
                      18.0f, cy,
                      sans(10.4f, theme::warning, FontWeight::Medium, HAlign::Left,
                           VAlign::Middle));
+        } else if (autoActive_) {
+            drawText("AUTO  \xC2\xB7  converging timebase + vertical range",
+                     18.0f, cy,
+                     sans(10.4f, theme::accent, FontWeight::Medium, HAlign::Left,
+                          VAlign::Middle));
         } else if (running_ || isCaptureBusy() || forceRecapture_) {
             drawText("DSCope acquiring  \xC2\xB7  FFT of live capture", 18.0f, cy,
                      sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left,
@@ -2744,6 +2766,10 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
         drawText("Waiting for trigger  \xC2\xB7  check signal connection, source and level",
                  18.0f, cy,
                  sans(10.4f, theme::warning, FontWeight::Medium, HAlign::Left, VAlign::Middle));
+    } else if (autoActive_) {
+        drawText("AUTO  \xC2\xB7  converging timebase + vertical range",
+                 18.0f, cy,
+                 sans(10.4f, theme::accent, FontWeight::Medium, HAlign::Left, VAlign::Middle));
     } else if (running_ || isCaptureBusy() || forceRecapture_) {
         drawText("DSCope acquiring", 18.0f, cy,
                  sans(10.4f, theme::textMuted, FontWeight::Regular, HAlign::Left, VAlign::Middle));
@@ -3043,9 +3069,6 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             }
             pendingViewSpanX_ = 0.0;
             pendingAutoFit_ = false;
-            if (autoRangePending_ && readyVersion >= autoRangeVersion_) {
-                autoRangePending_ = false;
-            }
             fftAutoView_ = true;
         }
         if (pendingVerticalFit_ && readyVersion >= pendingVerticalFitVersion_) {
@@ -3060,6 +3083,11 @@ bool App::pollCaptureResult(uint64_t nowNs) {
         statsDirty_ = true;
         spectrumDirty_ = true;
         nextAcquireNs_ = nowNs;
+        if (autoActive_ && readyVersion == configVersion_ &&
+            capture_->id != autoEvaluatedCaptureId_) {
+            // Closed-loop Auto advances exactly once per newly applied frame.
+            evaluateAuto();
+        }
         return true;
     }
     if (failure == CaptureFailure::TriggerTimeout) {
@@ -3086,7 +3114,7 @@ bool App::pollCaptureResult(uint64_t nowNs) {
     }
     sourceError_ = error.empty() ? "capture failed" : error;
     triggerWaiting_ = false;
-    autoRangePending_ = false;
+    cancelAuto();
     running_ = false;
     forceRecapture_ = false;
     SDL_Log("SmoothView: capture source error: %s", sourceError_.c_str());
@@ -3197,7 +3225,12 @@ int App::triggerSignalChannelIndex() const {
     if (!capture_ || capture_->channels.empty()) {
         return -1;
     }
-    const int wantedHardware = request_.trigger.source == TriggerSource::Ch1 ? 1 : 0;
+    uint8_t wantedHardware = 0;
+    if (request_.trigger.source == TriggerSource::Ch1) {
+        wantedHardware = 1;
+    } else if (request_.trigger.source == TriggerSource::Auto) {
+        wantedHardware = request_.trigger.autoChannel > 1 ? 0 : request_.trigger.autoChannel;
+    }
     const std::string wantedName = wantedHardware == 0 ? "CH0" : "CH1";
     for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
         const Channel& channel = capture_->channels[static_cast<size_t>(i)];
@@ -3244,6 +3277,7 @@ void App::setTriggerLevelToSignal() {
     if (!capture_) {
         return;
     }
+    cancelAuto();
     double level = suggestedTriggerLevel();
     if (!std::isfinite(level)) {
         const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
@@ -3261,6 +3295,7 @@ void App::fixClippedRanges() {
     if (!capture_) {
         return;
     }
+    cancelAuto();
     constexpr size_t kChoiceCount =
         sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]);
     bool changed = false;
@@ -3309,6 +3344,7 @@ void App::stepChannelVdiv(int channel, int direction) {
     if (channel < 0 || channel >= 2 || direction == 0) {
         return;
     }
+    cancelAuto();
     constexpr size_t kChoiceCount =
         sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]);
     uint16_t current = request_.channels[channel].vdivMv;
@@ -3522,6 +3558,10 @@ void App::setCaptureMode(uint8_t mask) {
         // back to free-running AUTO instead of letting the hardware time out.
         request_.trigger.source = TriggerSource::Auto;
     }
+    if (request_.trigger.autoChannel > 1 ||
+        !(mask & (1u << request_.trigger.autoChannel))) {
+        request_.trigger.autoChannel = (mask == 0x02u) ? 1 : 0;
+    }
     if (capture_) {
         const char* wanted = mask == 0x01 ? "CH0" : (mask == 0x02 ? "CH1" : nullptr);
         if (wanted) {
@@ -3538,6 +3578,7 @@ void App::setCaptureMode(uint8_t mask) {
     const AutoTimebasePlan plan = planAutoTimebase(span, mask);
     request_.sampleRateHz = plan.sampleRateHz;
     request_.samplesPerChannel = plan.samplesPerChannel;
+    cancelAuto();
     lastAutoVdivMv_[0] = 0;
     lastAutoVdivMv_[1] = 0;
     autoTimebasePending_ = false;
@@ -3623,143 +3664,448 @@ void App::applyAutoTimebase() {
     spectrumDirty_ = true;
 }
 
+int App::autoReferenceHardwareChannel() const {
+    int selectedHw = -1;
+    if (capture_ && selected_ >= 0 &&
+        static_cast<size_t>(selected_) < capture_->channels.size()) {
+        const Channel& selected = capture_->channels[static_cast<size_t>(selected_)];
+        if (selected.enabled && selected.name == "CH0") {
+            selectedHw = 0;
+        } else if (selected.enabled && selected.name == "CH1") {
+            selectedHw = 1;
+        }
+    }
+    if (selectedHw >= 0) {
+        return selectedHw;
+    }
+    if (capture_) {
+        for (const Channel& channel : capture_->channels) {
+            if (!channel.enabled) {
+                continue;
+            }
+            if (channel.name == "CH0") {
+                return 0;
+            }
+            if (channel.name == "CH1") {
+                return 1;
+            }
+        }
+    }
+    return (request_.channelMask == 0x02u) ? 1 : 0;
+}
+
+uint16_t App::autoTargetVdivForChannel(int hardwareChannel, const Channel& channel) const {
+    constexpr size_t kChoiceCount =
+        sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]);
+    uint16_t currentMv = request_.channels[hardwareChannel].vdivMv;
+    if (currentMv == 0) {
+        currentMv = request_.vdivMv ? request_.vdivMv : 1000;
+    }
+    if (!capture_ || channel.samples.empty()) {
+        return currentMv;
+    }
+    const Measurements m = measureVisible(channel, capture_->sampleRate, 0.0,
+                                          std::max(capture_->duration(), 1e-9));
+    if (!m.valid) {
+        return currentMv;
+    }
+    const double span = std::max(0.0, m.maximum - m.minimum);
+    const double center = (m.maximum + m.minimum) * 0.5;
+    constexpr double kScreenDivs = 8.0; // leave one division of headroom
+    constexpr double kMaxCenterDivs = 4.3;
+    uint16_t chosenMv = kCaptureVdivChoicesMv[0];
+    for (uint16_t mv : kCaptureVdivChoicesMv) {
+        const double voltsPerDiv = static_cast<double>(mv) / 1000.0;
+        if (span <= kScreenDivs * voltsPerDiv &&
+            std::abs(center) <= kMaxCenterDivs * voltsPerDiv) {
+            chosenMv = mv;
+            break;
+        }
+        chosenMv = mv; // fall back to the largest scale
+    }
+    if (chosenMv < currentMv) {
+        const double currentDiv = static_cast<double>(currentMv) / 1000.0;
+        const double currentCapacity = kScreenDivs * currentDiv;
+        const bool currentFits =
+            span <= currentCapacity && std::abs(center) <= kMaxCenterDivs * currentDiv;
+        const bool reasonablyUtilized =
+            currentCapacity > 0.0 && span >= 0.30 * currentCapacity;
+        const bool previouslyAutoSelected = lastAutoVdivMv_[hardwareChannel] == currentMv;
+        if (currentFits && (previouslyAutoSelected || reasonablyUtilized)) {
+            chosenMv = currentMv;
+        }
+    }
+    // Hardware raw codes that hit the rails / DSView's near-clipping window
+    // force at least one coarser gear, even if the visible trace is clipped
+    // into a misleadingly small software span.
+    if (channel.hardwareValid) {
+        const bool over = channel.hardwareMinRaw == 0 || channel.hardwareMaxRaw == 255;
+        const bool out = channel.hardwareMinRaw <= 0x20 || channel.hardwareMaxRaw >= 0xE0;
+        if (over || out) {
+            size_t index = kChoiceCount;
+            for (size_t i = 0; i < kChoiceCount; ++i) {
+                if (kCaptureVdivChoicesMv[i] == currentMv) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index < kChoiceCount - 1) {
+                chosenMv = std::max(chosenMv, kCaptureVdivChoicesMv[index + 1]);
+            }
+        }
+    }
+    return chosenMv;
+}
+
+void App::cancelAuto() {
+    const bool wasActive = autoActive_ || autoHorizontal_ || autoVertical_;
+    autoActive_ = false;
+    autoHorizontal_ = false;
+    autoVertical_ = false;
+    autoVerticalOver_[0] = autoVerticalOver_[1] = false;
+    autoOverCount_[0] = autoOverCount_[1] = 0;
+    autoDeadlineNs_ = 0;
+    autoEvaluatedCaptureId_ = 0;
+    if (wasActive) {
+        // A user gesture taking over must not let an old Auto recapture reset
+        // the view when it eventually arrives.
+        pendingAutoFit_ = false;
+        pendingAutoFitVersion_ = 0;
+    }
+}
+
 void App::autoSet() {
     if (!capture_ || !captureSource_ || capture_->channels.empty()) {
         return;
     }
-    // Ignore repeated presses while the current auto-range recapture is still
-    // pending; otherwise the second pass measures the previous, coarser frame.
-    if (autoRangePending_) {
+    // DSView ignores auto_start() while an Auto pass is already running.
+    if (autoActive_) {
+        return;
+    }
+    startAuto();
+}
+
+void App::startAuto() {
+    if (!capture_ || !captureSource_) {
+        return;
+    }
+    autoTimebasePending_ = false;
+    autoTimebaseDeadlineNs_ = 0;
+    pendingVerticalFit_ = false;
+    autoActive_ = true;
+    autoHorizontal_ = true;
+    autoVertical_ = true;
+    autoVerticalOver_[0] = autoVerticalOver_[1] = false;
+    autoOverCount_[0] = autoOverCount_[1] = 0;
+    autoDeadlineNs_ = SDL_GetTicksNS() + 10'000'000'000ULL;
+    autoEvaluatedCaptureId_ = 0;
+    autoStepCount_ = 0;
+    for (int ch = 0; ch < 2; ++ch) {
+        autoTargetVdivMv_[ch] = 0;
+        autoChannelDone_[ch] = true;
+    }
+
+    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+    const int refHw = autoReferenceHardwareChannel();
+    // Match DsoSignal::auto_start(): Auto preselects free-running triggering
+    // on the reference channel. The hardware source high nibble carries the
+    // channel just like SR_CONF_TRIGGER_CHANNEL.
+    request_.trigger.source = TriggerSource::Auto;
+    if (refHw >= 0 && refHw < 2 && (mask & (1u << refHw))) {
+        request_.trigger.autoChannel = static_cast<uint8_t>(refHw);
+    }
+
+    bool anyVertical = false;
+    for (const Channel& channel : capture_->channels) {
+        const int hw = channel.name == "CH0" ? 0 : (channel.name == "CH1" ? 1 : -1);
+        if (hw < 0 || !channel.enabled || channel.samples.empty() ||
+            !(mask & (1u << hw))) {
+            continue;
+        }
+        autoTargetVdivMv_[hw] = autoTargetVdivForChannel(hw, channel);
+        autoChannelDone_[hw] = false;
+        anyVertical = true;
+    }
+    if (!anyVertical) {
+        autoVertical_ = false;
+    }
+    evaluateAuto();
+}
+
+void App::evaluateAuto() {
+    if (!autoActive_ || !capture_ || capture_->channels.empty()) {
+        return;
+    }
+    if (capture_->id == autoEvaluatedCaptureId_) {
+        return;
+    }
+    autoEvaluatedCaptureId_ = capture_->id;
+
+    const double duration = std::max(capture_->duration(), 1e-9);
+    const double rate = std::max(capture_->sampleRate, 1.0);
+    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+    CaptureRequest next = request_;
+    bool changed = false;
+
+    if (next.trigger.source != TriggerSource::Auto) {
+        next.trigger.source = TriggerSource::Auto;
+        changed = true;
+    }
+    const int refHw = autoReferenceHardwareChannel();
+    if (refHw >= 0 && refHw < 2 && (mask & (1u << refHw)) &&
+        next.trigger.autoChannel != static_cast<uint8_t>(refHw)) {
+        next.trigger.autoChannel = static_cast<uint8_t>(refHw);
+        changed = true;
+    }
+
+    auto channelIndexForHardware = [&](int hw) -> int {
+        const std::string name = hw == 0 ? "CH0" : "CH1";
+        for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
+            if (capture_->channels[static_cast<size_t>(i)].name == name) {
+                return i;
+            }
+        }
+        return -1;
+    };
+
+    // Reference channel measurements: prefer the FPGA's cycle counter when
+    // present (DSView uses the same hardware fields), fall back to software
+    // period detection for software/test sources.
+    const int refIndex = channelIndexForHardware(refHw);
+    double period = 0.0;
+    if (refIndex >= 0) {
+        const Channel& refChannel = capture_->channels[static_cast<size_t>(refIndex)];
+        if (refChannel.enabled) {
+            if (refChannel.hardwareValid && refChannel.hardwareLevelValid &&
+                refChannel.hardwarePeriodSeconds > 0.0) {
+                period = refChannel.hardwarePeriodSeconds;
+            } else {
+                const Measurements m = measureVisible(refChannel, rate, 0.0, duration);
+                if (m.valid && m.frequency > 0.0) {
+                    period = 1.0 / m.frequency;
+                }
+            }
+        }
+    }
+
+    // Horizontal Auto step: DSView's convergence rule (roughly 2.5–6.7
+    // periods on screen: period within 1.5–4 horizontal divisions). One
+    // timebase step per applied capture keeps the display stable instead of
+    // jumping directly to a point estimate.
+    if (autoHorizontal_) {
+        if (!(period > 0.0)) {
+            autoHorizontal_ = false;
+        } else {
+            const double currentSpan =
+                view_.spanX() > 0.0 ? view_.spanX() : duration;
+            const double horiRes = currentSpan / 10.0;
+            const double cycles = currentSpan / period;
+            const bool tooFew = cycles < 3.0 || period > 4.0 * horiRes;
+            const bool tooMany = cycles > 6.0 && period < 1.5 * horiRes;
+            if (tooFew || tooMany) {
+                const double nextSpan = std::clamp(
+                    tooFew ? currentSpan * 2.0 : currentSpan * 0.5,
+                    10e-6, kCaptureMaxSnapshotDurationSeconds);
+                if (std::abs(nextSpan - currentSpan) > currentSpan * 1e-6) {
+                    const AutoTimebasePlan plan = planAutoTimebase(nextSpan, mask);
+                    if (plan.sampleRateHz != next.sampleRateHz ||
+                        plan.samplesPerChannel != next.samplesPerChannel) {
+                        next.sampleRateHz = plan.sampleRateHz;
+                        next.samplesPerChannel = plan.samplesPerChannel;
+                        changed = true;
+                    } else {
+                        autoHorizontal_ = false;
+                    }
+                } else {
+                    autoHorizontal_ = false;
+                }
+            } else {
+                autoHorizontal_ = false;
+            }
+        }
+    }
+
+    // Vertical Auto step: move each enabled hardware channel at most one gear
+    // toward the target per frame, keep the signal midpoint centred with the
+    // hardware offset DAC, and react to real FPGA over/out-of-range flags.
+    if (autoVertical_) {
+        bool anyPending = false;
+        for (int hw = 0; hw < 2; ++hw) {
+            if (autoChannelDone_[hw]) {
+                continue;
+            }
+            const int index = channelIndexForHardware(hw);
+            if (index < 0 || !(mask & (1u << hw))) {
+                autoChannelDone_[hw] = true;
+                continue;
+            }
+            const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+            if (!channel.enabled || channel.samples.empty()) {
+                autoChannelDone_[hw] = true;
+                continue;
+            }
+            constexpr size_t kChoiceCount =
+                sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]);
+            auto choiceIndex = [&](uint16_t mv) -> size_t {
+                for (size_t i = 0; i < kChoiceCount; ++i) {
+                    if (kCaptureVdivChoicesMv[i] == mv) {
+                        return i;
+                    }
+                }
+                return 6; // default 1 V/div
+            };
+            uint16_t currentMv = request_.channels[hw].vdivMv;
+            if (currentMv == 0) {
+                currentMv = request_.vdivMv ? request_.vdivMv : 1000;
+            }
+            size_t currentIndex = choiceIndex(currentMv);
+
+            if (channel.hardwareValid) {
+                const uint8_t rawMin = channel.hardwareMinRaw;
+                const uint8_t rawMax = channel.hardwareMaxRaw;
+                const bool over = rawMin == 0 || rawMax == 255;
+                const bool out = rawMin <= 0x20 || rawMax >= 0xE0;
+                const bool under = rawMax <= 0xA0 && rawMin >= 0x60;
+                if (over) {
+                    if (!autoVerticalOver_[hw]) {
+                        autoOverCount_[hw] = 0;
+                    }
+                    autoVerticalOver_[hw] = true;
+                }
+                if (over || out) {
+                    if (currentIndex < kChoiceCount - 1) {
+                        const uint16_t coarser = kCaptureVdivChoicesMv[currentIndex + 1];
+                        if (coarser > autoTargetVdivMv_[hw]) {
+                            autoTargetVdivMv_[hw] = coarser;
+                        }
+                    }
+                }
+                if (autoVerticalOver_[hw] && under) {
+                    if (++autoOverCount_[hw] > 16) {
+                        autoVerticalOver_[hw] = false;
+                    }
+                } else {
+                    autoOverCount_[hw] = 0;
+                }
+            }
+
+            uint16_t targetMv = autoTargetVdivMv_[hw];
+            if (targetMv == 0) {
+                targetMv = currentMv;
+            }
+            const size_t targetIndex = choiceIndex(targetMv);
+            size_t nextIndex = currentIndex;
+            if (currentIndex < targetIndex) {
+                nextIndex = currentIndex + 1;
+            } else if (currentIndex > targetIndex) {
+                nextIndex = currentIndex - 1;
+            }
+            const uint16_t nextMv = kCaptureVdivChoicesMv[nextIndex];
+
+            const Measurements m = measureVisible(channel, rate, 0.0, duration);
+            uint16_t nextOffset = request_.channels[hw].offsetCode;
+            if (m.valid) {
+                const double center = (m.maximum + m.minimum) * 0.5;
+                const double voltsPerCount =
+                    static_cast<double>(nextMv) * 10.0 / 235.0 / 1000.0;
+                if (voltsPerCount > 0.0) {
+                    const long offset =
+                        std::lround(128.0 + center / voltsPerCount);
+                    nextOffset = static_cast<uint16_t>(
+                        std::clamp<long>(offset, 10, 245));
+                }
+            }
+            bool thisChanged = false;
+            if (next.channels[hw].vdivMv != nextMv) {
+                next.channels[hw].vdivMv = nextMv;
+                thisChanged = true;
+            }
+            // 1-count deadband: real ADC noise can wobble the computed centre
+            // by a code or two; do not chase it with endless recaptures.
+            if (std::abs(static_cast<int>(nextOffset) -
+                         static_cast<int>(request_.channels[hw].offsetCode)) >= 2 &&
+                next.channels[hw].offsetCode != nextOffset) {
+                next.channels[hw].offsetCode = nextOffset;
+                thisChanged = true;
+            }
+            if (thisChanged) {
+                changed = true;
+            }
+            if (nextIndex == targetIndex && !thisChanged) {
+                autoChannelDone_[hw] = true;
+                lastAutoVdivMv_[hw] = targetMv;
+            } else {
+                anyPending = true;
+            }
+        }
+        if (!anyPending) {
+            autoVertical_ = false;
+        }
+    }
+
+    // Trigger level: midpoint of the reference signal (hardware min/max
+    // midpoint in DSView; equivalent visible-window measurement here).
+    if (refIndex >= 0 && capture_->channels[static_cast<size_t>(refIndex)].enabled) {
+        const Channel& refChannel = capture_->channels[static_cast<size_t>(refIndex)];
+        const Measurements m = measureVisible(refChannel, rate, 0.0, duration);
+        if (m.valid) {
+            const double level = std::clamp((m.minimum + m.maximum) * 0.5, -20.0, 20.0);
+            if (std::abs(level - request_.trigger.levelVolts) > 1e-6) {
+                next.trigger.levelVolts = level;
+                changed = true;
+            }
+        }
+    }
+
+    if (changed) {
+        next.vdivMv = next.channels[0].vdivMv ? next.channels[0].vdivMv : next.vdivMv;
+        request_ = next;
+        autoTimebasePending_ = false;
+        autoTimebaseDeadlineNs_ = 0;
+        const bool finishing = !autoHorizontal_ && !autoVertical_;
+        if (finishing) {
+            autoActive_ = false;
+            autoDeadlineNs_ = 0;
+            autoEvaluatedCaptureId_ = 0;
+        }
+        markConfigChanged(true);
+        pendingAutoFit_ = true;
+        pendingAutoFitVersion_ = configVersion_;
+        pendingViewSpanX_ = 0.0;
+        fftAutoView_ = true;
+        spectrumDirty_ = true;
+        ++autoStepCount_;
         return;
     }
 
-    const double oldDuration = std::max(capture_->duration(), 1e-9);
-    const double oldRate = std::max(capture_->sampleRate, 1.0);
-
-    // Pick a reference channel: the selected trace when possible, otherwise
-    // the first enabled hardware channel that reports a period.
-    auto channelFrequency = [&](int index) {
-        if (index < 0 || static_cast<size_t>(index) >= capture_->channels.size()) {
-            return 0.0;
+    // Even when the settings already match the target, a manual AUTO press
+    // should refresh the capture once (DSView waits for the next frame too).
+    if (autoStepCount_ == 0) {
+        request_ = next;
+        const bool finishing = !autoHorizontal_ && !autoVertical_;
+        if (finishing) {
+            autoActive_ = false;
+            autoDeadlineNs_ = 0;
+            autoEvaluatedCaptureId_ = 0;
         }
-        const Channel& channel = capture_->channels[static_cast<size_t>(index)];
-        if (!channel.enabled || channel.samples.empty()) {
-            return 0.0;
-        }
-        const Measurements m = measureVisible(channel, oldRate, 0.0, oldDuration);
-        return m.valid ? m.frequency : 0.0;
-    };
-    double frequency = channelFrequency(selected_);
-    if (!(frequency > 0.0)) {
-        for (int i = 0; i < static_cast<int>(capture_->channels.size()) && i < 2; ++i) {
-            frequency = channelFrequency(i);
-            if (frequency > 0.0) {
-                break;
-            }
-        }
+        markConfigChanged(true);
+        pendingAutoFit_ = true;
+        pendingAutoFitVersion_ = configVersion_;
+        pendingViewSpanX_ = 0.0;
+        fftAutoView_ = true;
+        spectrumDirty_ = true;
+        ++autoStepCount_;
+        return;
     }
 
-    // Horizontal auto range: show about eight periods, using the highest
-    // sample rate that fits the visible window into hardware record memory.
-    constexpr double kTargetCycles = 8.0;
-    const double targetDuration =
-        std::clamp(kTargetCycles / std::max(frequency, 1e-9), 10e-6,
-                   kCaptureMaxSnapshotDurationSeconds);
-    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
-    const AutoTimebasePlan plan = planAutoTimebase(targetDuration, mask);
-
-    CaptureRequest next = request_;
-    next.sampleRateHz = plan.sampleRateHz;
-    next.samplesPerChannel = plan.samplesPerChannel;
-    const double triggerLevel = suggestedTriggerLevel();
-    if (std::isfinite(triggerLevel)) {
-        next.trigger.levelVolts = triggerLevel;
-    }
-
-    // Vertical auto range for each enabled hardware channel: pick the most
-    // sensitive V/div that keeps the full swing with margin, and move the
-    // front-end zero so the signal midpoint sits near mid-ADC. This uses the
-    // 8-bit converter's range instead of only zooming the drawn trace.
-    constexpr double kScreenDivs = 8.0; // leave one division of headroom
-    constexpr double kMaxCenterDivs = 4.3;
-    for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
-        const Channel& channel = capture_->channels[static_cast<size_t>(i)];
-        int ch = -1;
-        if (channel.name == "CH0") {
-            ch = 0;
-        } else if (channel.name == "CH1") {
-            ch = 1;
-        }
-        if (ch < 0 || !channel.enabled || channel.samples.empty()) {
-            continue;
-        }
-        const Measurements m = measureVisible(channel, oldRate, 0.0, oldDuration);
-        if (!m.valid) {
-            continue;
-        }
-        const double span = std::max(0.0, m.maximum - m.minimum);
-        const double center = (m.maximum + m.minimum) * 0.5;
-        const uint16_t currentMv = request_.channels[ch].vdivMv
-                                       ? request_.channels[ch].vdivMv
-                                       : (request_.vdivMv ? request_.vdivMv : 1000);
-        uint16_t chosenMv = kCaptureVdivChoicesMv[0];
-        for (uint16_t mv : kCaptureVdivChoicesMv) {
-            const double voltsPerDiv = static_cast<double>(mv) / 1000.0;
-            if (span <= kScreenDivs * voltsPerDiv &&
-                std::abs(center) <= kMaxCenterDivs * voltsPerDiv) {
-                chosenMv = mv;
-                break;
-            }
-            chosenMv = mv; // fall back to the largest scale
-        }
-        // Hysteresis: if the current gear already fits comfortably and is
-        // reasonably utilized, don't jump to a more sensitive gear on a repeat
-        // press just because coarse-quantized min/max moved slightly. Smaller
-        // gears are only selected when the signal fills at least ~30% of the
-        // current range; a much smaller signal still autoscales down.
-        if (chosenMv < currentMv) {
-            const double currentDiv = static_cast<double>(currentMv) / 1000.0;
-            const double currentCapacity = kScreenDivs * currentDiv;
-            const bool currentFits =
-                span <= currentCapacity &&
-                std::abs(center) <= kMaxCenterDivs * currentDiv;
-            const bool reasonablyUtilized =
-                currentCapacity > 0.0 && span >= 0.30 * currentCapacity;
-            // A gear previously chosen by AUTO is sticky while it still fits,
-            // so repeated presses never keep shrinking toward a finer gear on
-            // small/noisy signals. A manual gear change clears this state.
-            const bool previouslyAutoSelected = lastAutoVdivMv_[ch] == currentMv;
-            if (currentFits && (previouslyAutoSelected || reasonablyUtilized)) {
-                chosenMv = currentMv;
-            }
-        }
-        lastAutoVdivMv_[ch] = chosenMv;
-        const double voltsPerCount =
-            static_cast<double>(chosenMv) * 10.0 / 235.0 / 1000.0;
-        const long offset =
-            std::lround(128.0 + (voltsPerCount > 0.0 ? center / voltsPerCount : 0.0));
-        next.channels[ch].vdivMv = chosenMv;
-        next.channels[ch].offsetCode =
-            static_cast<uint16_t>(std::clamp<long>(offset, 10, 245));
-    }
-    next.vdivMv = next.channels[0].vdivMv ? next.channels[0].vdivMv : next.vdivMv;
-
-    request_ = next;
-    autoTimebasePending_ = false;
-    autoTimebaseDeadlineNs_ = 0;
-    markConfigChanged(true);
-    // Wait for the matching capture before refitting the view, so a stale
-    // in-flight frame cannot overwrite the new timebase.
-    pendingAutoFitVersion_ = configVersion_;
-    pendingAutoFit_ = true;
-    pendingViewSpanX_ = 0.0;
-    autoRangePending_ = true;
-    autoRangeVersion_ = configVersion_;
-    fftAutoView_ = true;
-    spectrumDirty_ = true;
+    autoActive_ = false;
+    autoHorizontal_ = false;
+    autoVertical_ = false;
+    autoDeadlineNs_ = 0;
 }
 
 void App::fitX() {
+    cancelAuto();
     if (plotMode_ == PlotMode::Fft) {
         if (spectrum_.valid) {
             fftView_.xMin = 0.0;
@@ -3779,6 +4125,7 @@ void App::fitX() {
 }
 
 void App::fitY(bool visibleOnly) {
+    cancelAuto();
     if (plotMode_ == PlotMode::Fft) {
         fftView_.yMin = -150.0;
         fftView_.yMax = 10.0;
@@ -3819,6 +4166,7 @@ void App::fitY(bool visibleOnly) {
 }
 
 void App::resetView() {
+    cancelAuto();
     if (plotMode_ == PlotMode::Fft) {
         fftAutoView_ = true;
         recomputeSpectrum();
@@ -3832,6 +4180,7 @@ void App::zoomX(double factor, float anchorX) {
     if (!(factor > 0.0)) {
         return;
     }
+    cancelAuto();
     const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
     const float ax = std::clamp(anchorX, plot.x, plot.right());
     if (plotMode_ == PlotMode::Fft) {
@@ -3873,6 +4222,7 @@ void App::zoomY(double factor, float anchorY) {
     if (!(factor > 0.0)) {
         return;
     }
+    cancelAuto();
     const Rect plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
     const float ay = std::clamp(anchorY, plot.y, plot.bottom());
     if (plotMode_ == PlotMode::Fft) {
@@ -3903,6 +4253,7 @@ void App::panXByPixels(float dx) {
     if (!capture_ || !hasLayout_) {
         return;
     }
+    cancelAuto();
     Viewport& vp = activeView();
     const double units = vp.spanX() / std::max(1.0f, lastLayout_.plot.w);
     vp.xMin -= static_cast<double>(dx) * units;
@@ -4229,6 +4580,7 @@ int App::hitTestChannel(Vec2 point) const {
 void App::activateTarget(const HitTarget& target) {
     switch (target.action) {
     case Action::RunToggle: {
+        cancelAuto();
         running_ = !running_;
         const uint64_t now = SDL_GetTicksNS();
         if (running_) {
@@ -4243,6 +4595,7 @@ void App::activateTarget(const HitTarget& target) {
         break;
     }
     case Action::SingleShot:
+        cancelAuto();
         running_ = false;
         forceRecapture_ = true;
         if (!isCaptureBusy()) {
@@ -4306,6 +4659,7 @@ void App::activateTarget(const HitTarget& target) {
         break;
     case Action::ToggleCoupling:
         if (target.channel >= 0 && target.channel < 2) {
+            cancelAuto();
             request_.channels[target.channel].acCoupling =
                 !request_.channels[target.channel].acCoupling;
             markConfigChanged(true);
@@ -4339,15 +4693,18 @@ void App::activateTarget(const HitTarget& target) {
             if (!triggerSourceUsable(source)) {
                 break;
             }
+            cancelAuto();
             request_.trigger.source = source;
             markConfigChanged(true);
         }
         break;
     case Action::SetTriggerSlope:
+        cancelAuto();
         request_.trigger.falling = target.channel == 1;
         markConfigChanged(true);
         break;
     case Action::AdjustTriggerLevel: {
+        cancelAuto();
         const double next = std::clamp(request_.trigger.levelVolts +
                                            static_cast<double>(target.channel) * 0.1,
                                        -20.0, 20.0);
@@ -4364,6 +4721,7 @@ void App::activateTarget(const HitTarget& target) {
         fixClippedRanges();
         break;
     case Action::AdjustHoldoff: {
+        cancelAuto();
         const int64_t delta = static_cast<int64_t>(target.channel) * 100'000LL; // 100 us steps
         const uint64_t next = static_cast<uint64_t>(std::clamp<int64_t>(
             static_cast<int64_t>(request_.trigger.holdoffNs) + delta, 0LL, 5'000'000LL));
@@ -4374,6 +4732,7 @@ void App::activateTarget(const HitTarget& target) {
         break;
     }
     case Action::AdjustMargin: {
+        cancelAuto();
         const int next = std::clamp(static_cast<int>(request_.trigger.margin) + target.channel, 0, 15);
         if (next != static_cast<int>(request_.trigger.margin)) {
             request_.trigger.margin = static_cast<uint8_t>(next);
@@ -4469,6 +4828,7 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
 
     const Layout& layout = lastLayout_;
     if (layout.plot.contains(mouse_)) {
+        cancelAuto();
         if (plotMode_ == PlotMode::Fft) {
             dragMode_ = DragMode::Pan;
             dragChannel_ = -1;
@@ -4530,6 +4890,7 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
             dragMode_ = DragMode::None;
         }
     } else if (plotMode_ == PlotMode::Time && layout.overview.contains(mouse_)) {
+        cancelAuto();
         const Rect visible = overviewViewportRect(layout);
         if (std::abs(mouse_.x - visible.x) <= 7.0f) {
             dragMode_ = DragMode::OverviewLeft;

@@ -89,7 +89,8 @@ uint16_t readLe16(const uint8_t* p) {
 bool sameTriggerSettings(const TriggerSettings& a, const TriggerSettings& b) {
     return a.source == b.source && a.falling == b.falling &&
            a.levelVolts == b.levelVolts && a.positionPercent == b.positionPercent &&
-           a.margin == b.margin && a.holdoffNs == b.holdoffNs;
+           a.margin == b.margin && a.holdoffNs == b.holdoffNs &&
+           a.autoChannel == b.autoChannel;
 }
 
 bool sameRequest(const CaptureRequest& a, const CaptureRequest& b) {
@@ -609,7 +610,8 @@ struct DscopeSource::Impl {
             triggerCodeForVoltage(trigger.levelVolts, currentVdiv[1], currentOffset[1])};
         if (!run(makeTriggerPositionCommand(currentTriggerHpos), "trigger position") ||
             !run(makeTriggerSlopeCommand(trigger.falling), "trigger slope") ||
-            !run(makeTriggerSourceCommand(static_cast<uint8_t>(trigger.source), 0),
+            !run(makeTriggerSourceCommand(static_cast<uint8_t>(trigger.source),
+                                          trigger.autoChannel),
                  "trigger source") ||
             !run(makeTriggerValueCommand(triggerCode[0], triggerCode[1]), "trigger value") ||
             !run(makeTriggerMarginCommand(trigger.margin), "trigger margin") ||
@@ -793,6 +795,38 @@ struct DscopeSource::Impl {
         capture->sourceName = "DSCope U2P20";
         capture->sampleRate = actualSampleRate;
 
+        auto fillHardwareMeasure = [&](Channel& channel, int metaIndex) {
+            if (!metadata.measureValid || metaIndex < 0 || metaIndex > 1) {
+                return;
+            }
+            const DsoMetadata::ChannelMeasure& measure = metadata.channel[metaIndex];
+            channel.hardwareValid = true;
+            channel.hardwareMinRaw = measure.minRaw;
+            channel.hardwareMaxRaw = measure.maxRaw;
+            channel.hardwareHighLevel = measure.highLevel;
+            channel.hardwareLowLevel = measure.lowLevel;
+            channel.hardwareLevelValid = measure.levelValid;
+            channel.hardwarePulseLevel = measure.pulseLevel;
+            channel.hardwareCycleCount = measure.cycleCount;
+            channel.hardwareCycleTotalSamples = measure.cycleTotalSamples;
+            channel.hardwareCyclePulseSamples = measure.cyclePulseSamples;
+            channel.hardwareCycleLowSamples = measure.cycleLowSamples;
+            // Same conversion as DSView DsoSignal::paint_mid: hardware cycle
+            // counters are expressed in base-channel sample clocks.
+            const double tfactor =
+                (2.0 / static_cast<double>(enabledChannels)) * 1'000'000'000.0 /
+                std::max(1.0, actualSampleRate);
+            channel.hardwarePeriodSeconds =
+                measure.cycleCount > 0
+                    ? (static_cast<double>(measure.cycleTotalSamples) /
+                       static_cast<double>(measure.cycleCount)) *
+                          tfactor
+                    : 0.0;
+            channel.hardwareCycles =
+                static_cast<double>(measure.cycleCount) +
+                ((measure.pulseLevel && measure.cycleLowSamples == 0) ? 1.0 : 0.0);
+        };
+
         const Color colors[kChannels] = {Color::fromHex(0x4DD9FF), Color::fromHex(0xFFB454)};
         if (enabledChannels == 2) {
             capture->channels.resize(kChannels);
@@ -804,6 +838,7 @@ struct DscopeSource::Impl {
                 channel.color = colors[ch];
                 channel.enabled = true;
                 channel.offset = 0.0;
+                fillHardwareMeasure(channel, ch);
                 channel.samples.resize(static_cast<size_t>(sampleCount));
             }
             const int zero0 = metadata.hwOffset0;
@@ -851,6 +886,7 @@ struct DscopeSource::Impl {
             channel.color = colors[active];
             channel.enabled = true;
             channel.offset = 0.0;
+            fillHardwareMeasure(channel, active);
             channel.samples.resize(static_cast<size_t>(sampleCount));
             const int zero = active == 0 ? metadata.hwOffset0 : metadata.hwOffset1;
             const float scale = voltageScaleVoltsPerCount(currentVdiv[active]);

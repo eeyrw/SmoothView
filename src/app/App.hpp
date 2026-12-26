@@ -82,6 +82,10 @@ struct AppDebugState {
     size_t fftSize = 0;
     bool triggerWaiting = false;
     std::string sourceError;
+    bool autoActive = false;
+    bool autoHorizontal = false;
+    bool autoVertical = false;
+    int autoSteps = 0;
 };
 
 class App {
@@ -270,6 +274,12 @@ private:
 
     Viewport defaultView() const;
     void autoSet();
+    void startAuto();
+    void cancelAuto();
+    void evaluateAuto();
+    int autoReferenceHardwareChannel() const;
+    uint16_t autoTargetVdivForChannel(int hardwareChannel,
+                                      const Channel& channel) const;
     void scheduleAutoTimebase();
     void applyAutoTimebase();
     void setCaptureMode(uint8_t mask);
@@ -312,8 +322,19 @@ private:
     uint64_t pendingViewSpanVersion_ = 0;
     uint64_t pendingVerticalFitVersion_ = 0;
     bool pendingVerticalFit_ = false;
-    bool autoRangePending_ = false;
-    uint64_t autoRangeVersion_ = 0;
+    // Closed-loop Auto state: one horizontal / vertical / trigger adjustment
+    // per freshly applied capture, like DSView's auto_set() but with explicit
+    // per-channel target storage and convergence tracking.
+    bool autoActive_ = false;
+    bool autoHorizontal_ = false;
+    bool autoVertical_ = false;
+    bool autoVerticalOver_[2] = {false, false};
+    int autoOverCount_[2] = {0, 0};
+    uint64_t autoDeadlineNs_ = 0;
+    uint64_t autoEvaluatedCaptureId_ = 0;
+    uint64_t autoStepCount_ = 0;
+    uint16_t autoTargetVdivMv_[2] = {0, 0};
+    bool autoChannelDone_[2] = {false, false};
     uint16_t lastAutoVdivMv_[2] = {0, 0};
     bool autoTimebasePending_ = false;
     uint64_t autoTimebaseDeadlineNs_ = 0;

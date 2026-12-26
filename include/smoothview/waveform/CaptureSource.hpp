@@ -30,15 +30,6 @@ inline bool triggerSourceMatchesChannels(TriggerSource source, uint8_t channelMa
     }
 }
 
-struct TriggerSettings {
-    TriggerSource source = TriggerSource::Auto;
-    bool falling = false;
-    double levelVolts = 1.5;
-    int positionPercent = 50; // horizontal trigger position, 1..99 %
-    uint8_t margin = 8;       // noise sensitivity 0..15
-    uint64_t holdoffNs = 0;   // passed through to the DSO holdoff command
-};
-
 struct ChannelSettings {
     bool acCoupling = false; // false = DC, true = AC
     /// Hardware vertical scale for this channel. 0 means "use CaptureRequest::vdivMv".
@@ -46,6 +37,19 @@ struct ChannelSettings {
     /// Hardware front-end offset code; 128 centres zero. Kept per channel so
     /// auto-range can centre each signal in the ADC window independently.
     uint16_t offsetCode = 128;
+};
+
+struct TriggerSettings {
+    TriggerSource source = TriggerSource::Auto;
+    bool falling = false;
+    double levelVolts = 1.5;
+    int positionPercent = 50; // horizontal trigger position, 1..99 %
+    uint8_t margin = 8;       // noise sensitivity 0..15
+    uint64_t holdoffNs = 0;   // passed through to the DSO holdoff command
+    /// Physical channel selected for free-running AUTO trigger (high nibble
+    /// of the hardware trigger-source command, matching DSView's
+    /// SR_CONF_TRIGGER_CHANNEL).
+    uint8_t autoChannel = 0;
 };
 
 struct CaptureRequest {

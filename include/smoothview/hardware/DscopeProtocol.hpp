@@ -173,6 +173,24 @@ struct DsoMetadata {
     uint8_t ch0Max = 0;
     uint8_t ch1Min = 0;
     uint8_t ch1Max = 0;
+
+    struct ChannelMeasure {
+        uint8_t minRaw = 0;
+        uint8_t maxRaw = 0;
+        uint8_t highLevel = 0;
+        uint8_t lowLevel = 0;
+        bool levelValid = false;
+        bool pulseLevel = false;
+        uint32_t cycleCount = 0;
+        uint32_t cycleTotalSamples = 0;
+        uint32_t cyclePulseSamples = 0;
+        uint32_t cycleLowSamples = 0;
+        uint32_t riseSamples = 0;
+        uint32_t fallSamples = 0;
+        uint64_t accSquare = 0;
+        uint32_t accMean = 0;
+    };
+    ChannelMeasure channel[2]{};
 };
 
 /// A non-AUTO capture with no qualifying trigger edge ends with a valid

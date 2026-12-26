@@ -226,6 +226,52 @@ DsoMetadata parseMetadata(const uint8_t* buffer, size_t length, uint64_t actualS
     metadata.ch1Max = m[130];
     metadata.ch1Min = m[131];
     metadata.hwOffset1 = m[166];
+
+    auto readU32 = [&](size_t offset) -> uint32_t {
+        if (base + offset + 4u > length) {
+            return 0;
+        }
+        return readLe32(m + offset);
+    };
+    auto readU64 = [&](size_t offset) -> uint64_t {
+        if (base + offset + 8u > length) {
+            return 0;
+        }
+        return static_cast<uint64_t>(m[offset]) |
+               (static_cast<uint64_t>(m[offset + 1]) << 8) |
+               (static_cast<uint64_t>(m[offset + 2]) << 16) |
+               (static_cast<uint64_t>(m[offset + 3]) << 24) |
+               (static_cast<uint64_t>(m[offset + 4]) << 32) |
+               (static_cast<uint64_t>(m[offset + 5]) << 40) |
+               (static_cast<uint64_t>(m[offset + 6]) << 48) |
+               (static_cast<uint64_t>(m[offset + 7]) << 56);
+    };
+    for (int ch = 0; ch < 2; ++ch) {
+        const size_t c = static_cast<size_t>(ch * 64);
+        DsoMetadata::ChannelMeasure& measure = metadata.channel[ch];
+        measure.maxRaw = m[c + 66];
+        measure.minRaw = m[c + 67];
+        measure.cycleCount = readU32(c + 68);
+        measure.cycleTotalSamples = readU32(c + 72);
+        measure.cyclePulseSamples = readU32(c + 76);
+        measure.cycleLowSamples = readU32(c + 80);
+        const uint32_t levelFlags = readU32(c + 84);
+        measure.levelValid = (levelFlags & 0x00008000u) != 0;
+        measure.pulseLevel = (levelFlags & 0x00004000u) != 0;
+        measure.highLevel = m[c + 86];
+        measure.lowLevel = m[c + 87];
+        measure.riseSamples = readU32(c + 88);
+        measure.fallSamples = readU32(c + 92);
+        measure.accSquare = readU64(c + 96) & 0x0000FFFFFFFFFFFFULL;
+        // DSView sums the four accumulator slots in normal (non-zero-branch)
+        // mode. Guard partial reads at the end of short packets.
+        const uint32_t mean0 = readU32(c + 104);
+        const uint32_t mean1 = readU32(c + 108);
+        const uint32_t mean2 = readU32(c + 112);
+        const uint32_t mean3 = readU32(c + 116);
+        measure.accMean = mean0 + mean1 + mean2 + mean3;
+    }
+
     metadata.valid = metadata.packetId == kDsoPacketId && metadata.vlen != 0;
     return metadata;
 }

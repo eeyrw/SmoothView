@@ -244,7 +244,7 @@ cmd        = 0x10 + (index << 7) + (dso_offset << 8)
 - U2P20 双通道、100 MHz 时 `divider = ceil(200/100/2) = 1`。
 - 触发关闭时（`trigger_en = 0`，`trigger_stages = 0`，所有 `trigger0/1` 为 `'X'`）：
   `trigger_source` 默认为 `DSO_TRIGGER_AUTO`（来自 `dscope.c` 初始化），`trigger_slope = DSO_TRIGGER_RISING (0)`，`trigger_margin = 8`，`trigger_holdoff = 0`，`trigger_hpos = 0`，`trig_value = 128`（8 位中点）。
-- 触发源编码：`trigger_source = (trigger_channel << 4) | source`；`source` 低 4 位枚举 `AUTO=0, CH0=1, CH1=2, CH0&CH1=3, CH0|CH1=4`，高 4 位为自动触发时的通道（当前实现固定为 0）。
+- 触发源编码：`trigger_source = (trigger_channel << 4) | source`；`source` 低 4 位枚举 `AUTO=0, CH0=1, CH1=2, CH0&CH1=3, CH0|CH1=4`，高 4 位为自动触发时的通道；SmoothView 的 `TriggerSettings::autoChannel` 会随 AUTO 参考通道（当前选中/首个使能硬件通道）更新并写入该半字节，默认 0。
 - 实机验证（U2P20，v0.4.x）：即使 `DSL_setting.mode` 保持 `0x0010`（不置 `trigger_en` 位），只需依次下发触发位置/斜率/源/比较值/余量/holdoff 命令即可工作；触发源 `AUTO/CH0`、上升/下降沿均正常。
 - 触发比较值按通道各自量程换算：`raw = round(offset_code - levelVolts / (vdivmV*10/235/1000))`，CH0/CH1 分别写入 `0x38 + (code0<<8) + (code1<<16)`（单源触发时只需对应通道正确）。
 - 触发位置：`hpos = pct * enabled_channels * limit_samples / 200`（源码公式与实测一致）。1 MSa/s × 8192 点下 10%–90% 各档上升沿位置误差 ≤1 个采样点；50 MSa/s × 400384 点、1.5 V 上升沿 50% 时触发沿正好落在第 200192 点（与 50% 窗口位置一致）。
@@ -393,6 +393,8 @@ vlen != 0
 
 参考代码 `get_measure()` 在状态有效时把 `ch0_acc_mean` 等累加（`!zero_branch` 时会把 `p1/p2/p3` 加到主值上）；之后 `receive_transfer()` 的显示侧再按 `hw_offset - acc_mean/sample_count` 计算均值电压。第一版只取出 `vlen`、`pkt_id`、`trig_offset`、`sample_divider`、`hw_offset[0..1]` 和少量状态位即可。
 
+SmoothView v0.7.11 的 `parseMetadata()` 已按上表解析两通道完整测量字段（`min/max`、`cyc_cnt/tlen/plen/llen`、`level_valid/plevel`、`high/low_level`、`cyc_rlen/flen`、`acc_square`、四路 `acc_mean` 累加、`hw_offset`），并在 `Channel::hardware*` 中保存周期（按 DSView `tfactor = (2/enabled)*1e9/samplerate` 换算）与周期数；闭环 Auto 用这些硬件状态判断周期、raw 削顶/接近满度与有效电平，软件/测试源则回退到波形测量。
+
 ### 6.3 样本排列、长度与触发偏移
 
 - `dso.data = cur_buf + 2 * trig_offset`（双通道，每采样点 2 字节）。
@@ -476,7 +478,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.7.10）
+## 9. SmoothView 硬件后端现状（v0.7.11）
 
 已实现并接入 UI 的部分：
 
@@ -493,7 +495,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
    - 采集结果由工作线程写回，UI 线程在帧边界取用；若结果到达时正在拖拽/按键，会等手势结束后再应用；
    - 新采集帧保留用户拖动过的通道显示偏置与显隐状态；采集失败时保留最后一帧，顶部状态显示 `HW ERROR`，状态栏显示错误并停止自动采集；
    - 触发面板提供源/斜率/电平/HOLDOFF/NOISE；画布触发电平线与顶部位置标记可拖动；不可用触发源（例如单通道 CH1 下的 CH0/组合源）会变暗并自动回落 `AUTO`，对应 DSView 对禁用通道触发的保护行为；AC/DC 逐通道按通道名映射（单通道 CH1 也能正确切换硬件 CH1 耦合）；顶栏 `ACQ` 选择 `2CH/CH0/CH1`；MATH 运算与 FFT 视图独立维护状态；
-   - **AUTO 硬件量程**：按选中/首个有周期通道估频，选约 8 个周期的记录窗口，并在 1 Mpts/通道记录内存内选择可行的最高采样率（1 kHz 方波 → 100 MSa/s、约 800 kpts）；逐通道选 V/div 并由硬件 offset 将信号中点居中，采集完成后自动适配 X/Y 视图；自动量程在重采期间忽略重复触发；AUTO 自动选出的挡位在仍能完整容纳信号时保持稳定（手动调整挡位后清除该状态），并辅以约 30% 利用率迟滞，避免自然噪声/粗量化导致 20 mV/div 再按一次跳到 10 mV/div；
+   - **AUTO 连续闭环状态机**：开始/结束时触发源切为 `AUTO`，自动触发通道写入硬件高半字节；每应用一帧只推进一步（对应 DSView `data_auto_lock`）：水平方向按 DSView 准则（周期在 1.5–4 个水平格内，约 2.5–6.7 周期）逐帧乘 2 放大或除 2 缩小时间窗并重算可行最高采样率；垂直方向每帧每通道最多移动一档 V/div，优先读取硬件测量块 raw min/max（削顶/接近满度强制升档）、周期计数与 `level_valid`，逐通道由硬件 offset 将信号中点居中，30% 利用率迟滞 + 上次 AUTO 选定挡位记忆避免噪声反复跳档；参考通道中点同步更新触发电平；约 10 s 超时，手动操作/暂停/单次采集立即取消，状态栏与顶栏显示 `AUTO` 收敛中；重复点击在 Auto 进行中忽略；采集完成后自动适配 X/Y 视图；
    - **缩放自适应采样率（智能时基）**：滚轮/键盘缩放时间轴或拖动概览窗口边缘后，等待 120 ms 手势停稳，再按当前可见时间跨度重算采样率与深度（双通道最高 100 MSa/s/1 Mpts/通道；单通道最高 200 MSa/s、2 Mpts），并额外保留约 2× 可见窗口的上下文（受记录内存上限约束）。单次快照窗口限制在约 120 ms（硬件完整单缓冲记录上限约 130–140 ms）；超过后硬件会进入滚动流式残包或返回空 `vlen=0` 超时包。重采后视图保持原可见跨度，同时保留用户当前的 Y 缩放/平移、通道偏置与右侧标尺（智能时基只改变水平采集窗口），因此概览窗口不会占满整条概览而失去拖动空间；放大时采样率只升不降；缩小时保持当前采样率直到记录长度放不进当前模式内存才降低；默认启动仍为 25 MSa/s，不把 100/200 MSa/s 写死为默认。
 3. `main.cpp` CLI：
    - 唯一采集源为真实硬件：`--source dscope`（默认）；`--channels 2|ch0|ch1`、可选覆盖 `--bitstream PATH`（默认使用内置 `firmware/DSCopeU2P20.bin`）、`--rate HZ`（默认 25 MHz；单通道最高 200 MHz）、`--samples N`（默认 262144；双通道最大 1 Mpts、单通道最大 2 Mpts）、`--vdiv MV`、`--offset N`；
@@ -514,10 +516,30 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 - UI 输入量程与显示网格：每个硬件通道卡片显示 `INPUT ±… V`（硬件 ADC 输入量程，由 vdiv 档位换算：满量程 10 格，即 ±5×vdiv，对应 ±50 mV–±10 V），两侧 `-`/`+` 手工步进且只影响该通道；通道区右上角 `AUTO RANGE`（以及画布 `AUTO` / 键 `A`）自动量程后立即刷新并下发 `CaptureRequest::channels[ch].vdivMv`。波形顶部 `VIEW Y .../div` 是软件显示网格缩放，与硬件输入量程是不同概念，不再共用 `/div` 命名；
 - UI 测量面板：时间模式下按所有使能通道分区同时显示 `VPP / RMS / FREQUENCY / MEAN`（通道越多分区越紧凑，测量区高度自适应）；FFT 模式仍显示选中通道的频谱指标。
 - UI 网格与电压标尺：顶部 `X/Y .../div (major)` 表示粗网格（大网格）的实际间距，细网格为大网格的 1/4（2×10ⁿ 步长）或 1/5；时间视图右侧按可见通道绘制与水平大网格对齐的独立彩色标尺与 0 V 参考线（单位 `V/mV/µV` 显示在标尺顶部通道标题中，刻度数字不再重复单位），读数已扣除该通道显示 offset，因此直接对应波形信号电压；拖动通道轨迹或其标尺只更新该通道并同步其标尺，拖动画布平移 X/Y 时所有标尺一起变化。切换 AC 耦合后仅重配纵向范围，使 AC 波形围绕 0 V 参考线居中且不丢失时间缩放。
-- 智能时基：1 kHz 方波默认 25 MSa/s × 262144 点（10.49 ms），滚轮放大 4 档（可见窗口 5.74 ms）后自动重采为 100 MSa/s × 1,000,000 点（10 ms，受 1 Mpts 上限约束，视图仍显示 5.74 ms，概览窗口约 57% 宽可拖动）；AUTO 得到 100 MSa/s、约 8 ms、CH0 500 mV/div + offset 197。
+- 智能时基：1 kHz 方波默认 25 MSa/s × 262144 点（10.49 ms），滚轮放大 4 档（可见窗口 5.74 ms）后自动重采为 100 MSa/s × 1,000,000 点（10 ms，受 1 Mpts 上限约束，视图仍显示 5.74 ms，概览窗口约 57% 宽可拖动）；闭环 AUTO 在 1 kHz 方波上逐步收敛到 100 MSa/s、约 524 kpts、5.24 ms、CH0 500 mV/div + offset 197。
 - 快照窗口上限：单/双通道在约 120–128 ms 窗口内返回完整记录（单通道 10 MSa/s × 1.2 Mpts、双通道 5 MSa/s × 600 kpts 均完整）；超过约 140 ms 后硬件转为滚动流式残包（`streamMode=1` 且 `vlen` 不足）或空 `vlen=0` 超时包；SmoothView 智能时基把窗口限制在 120 ms 并拒绝不完整流式快照。
 - 单通道：CH0 200 MSa/s × 2,000,000 点、100 MSa/s × 2,000,000 点、CH1 100 MSa/s × 1,000,000 点均正常；正常采集 COMB `0x6E` 保持 `0x03`（误写 `0x0D/0x0E` 会导致 200 MSa/s 奇偶采样点交错偏移）。
 - FFT：默认 25 MSa/s × 262144 点（Hann、FFTW3 float + 5-smooth 长度、最高 2,097,152 点）给出 1.00 kHz 基波和 3/5/7 次谐波，分辨率 95.37 Hz；单通道 200 MSa/s × 2,000,000 点分辨率约 100 Hz。支持 Hann/Hamming/Blackman/Rect 窗、实时功率平均与最强 3 个次峰标记。
+
+### 9.1 对照 DSView 的细节审查（v0.7.11）
+
+已补齐的差异：
+
+- **硬件状态块测量字段**：不再只读 `vlen/hw_offset/min/max`，现已解析周期计数、周期总长/高低电平长度、电平有效位、`high/low_level`、上升/下降长度、`acc_square` 与四路 `acc_mean`（见 6.2 节），并随采集传给 UI。
+- **AUTO 状态机语义**：连续闭环每帧一步、硬件 `level_valid`/周期驱动水平步进、raw 削顶/接近满度驱动垂直升档、触发电平中点、结束/开始时触发源 `AUTO`、自动触发通道高半字节、10 s 超时与数据锁等价物（每帧只评估一次）均已实现；同时保留我们自己的硬件 offset 中点居中和 30% 粘性迟滞，后者比 DSView 原始 Auto 在自然噪声小信号上更稳定。
+- **重复采集轻量路径**：参数不变时不再每帧 sync/重配耦合，AC 建立时间只在实际切换时等待；稳态 25 MSa/s × 262144 点约 69–70 ms/帧。
+- **设备重开兼容**：打开设备先清 `CTR0` 再校验 HDL 版本，与 DSView `dsl_dev_open()` 一致，避免从 DSView 切回后读到错误 HDL 版本。
+
+经审查仍保留为后续工作/不同取舍的 DSView 细节：
+
+- **显示包络 mipmap**：DSView 在数据追加时预构建多级 min/max mipmap；SmoothView 在绘制时按像素列现算包络（主图 + 概览各扫描一次），默认 262k 点足够快，1–2 Mpts 时可继续优化。
+- **硬件测量直接用于测量面板**：DSView 面板的均值/RMS/频率等直接取 FPGA 状态块；SmoothView 现在用软件只测当前可见窗口（滚动/缩放后仍与画面一致，也支持测试源），后续可按需把硬件值作为另一组整记录指标显示。
+- **自动零点/细增益校准**：DSView 的 `dso_zero()`、`dsl_probe_cali_fgain()`、`AUTO_VGAIN` 的 `vpos_trans` 修正仍未移植，目前只用 EEPROM 前端表，绝对精度与单通道高速边沿仍属实验性质。
+- **探头倍率 x1/x10/x100**：DSView 通道面板有探头倍率与 `map_min/max` 缩放；SmoothView 目前直接把硬件 V/div 当最终量程。
+- **高级触发/多级逻辑触发**：DSView 的 `DSL_setting` 有 16 个触发级并可配置组合逻辑，UI 还有组合触发/边沿多条件；SmoothView 目前只有单级边沿触发（AUTO/CH0/CH1/C0&C1/C0|C1 源）与 margin/holdoff。
+- **Stream/Roll 与超长记录**：DSView 支持流模式/滚动长记录与 RLE；SmoothView 为完整性把单次快照限制在 120 ms 内并拒绝不完整流式残包。
+- **文件与参考波形**：DSView 可保存/加载会话、导出 CSV、参考波形/FFT 多路；SmoothView 目前只实时显示单次/连续真实采集。
+- **采样率/时基选项**：DSView 使用 1-2-5 分度时基表并可配合任意采样率；SmoothView 使用 U2P20 兼容的离散采样率列表与等分日期/深度计划。
 
 后续工作：
 

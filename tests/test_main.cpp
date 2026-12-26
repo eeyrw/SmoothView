@@ -175,6 +175,12 @@ void testDscopeProtocol() {
         buffer[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFF);
         buffer[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFF);
     };
+    auto put64 = [&](size_t offset, uint64_t value) {
+        for (int i = 0; i < 8; ++i) {
+            buffer[offset + static_cast<size_t>(i)] =
+                static_cast<uint8_t>((value >> (8 * i)) & 0xFF);
+        }
+    };
     put16(base + 0, kDsoPacketId);
     put16(base + 2, 0x005A);
     put32(base + 4, static_cast<uint32_t>(actualSamples) | 0x40000000u | 0x80000000u);
@@ -182,9 +188,31 @@ void testDscopeProtocol() {
     buffer[base + 11] = static_cast<uint8_t>(0x80u | (2u << 3) | 3u); // toggle bit + trig channel/offset
     buffer[base + 66] = 133;
     buffer[base + 67] = 131;
+    put32(base + 68, 4u);    // ch0 cyc_cnt
+    put32(base + 72, 400u);  // ch0 cyc_tlen
+    put32(base + 76, 200u);  // ch0 cyc_plen
+    put32(base + 80, 0u);    // ch0 cyc_llen
+    put32(base + 84, 0x0000C000u); // level_valid | plevel
+    buffer[base + 86] = 200;
+    buffer[base + 87] = 40;
+    put32(base + 88, 10u);
+    put32(base + 92, 12u);
+    put64(base + 96, 123456789ULL);
+    put32(base + 104, 1000u);
+    put32(base + 108, 2u);
+    put32(base + 112, 3u);
+    put32(base + 116, 4u);
     buffer[base + 102] = 210;
     buffer[base + 130] = 137;
     buffer[base + 131] = 134;
+    put32(base + 132, 5u);   // ch1 cyc_cnt
+    put32(base + 136, 500u); // ch1 cyc_tlen
+    put32(base + 140, 250u);
+    put32(base + 144, 0u);
+    put32(base + 148, 0x00008000u);
+    buffer[base + 150] = 190;
+    buffer[base + 151] = 60;
+    put32(base + 168, 2000u); // ch1 acc_mean (first slot)
     buffer[base + 166] = 200;
 
     const DsoMetadata meta = parseMetadata(buffer.data(), buffer.size(), actualSamples, 2);
@@ -201,6 +229,24 @@ void testDscopeProtocol() {
     CHECK(meta.ch0Max == 133 && meta.ch0Min == 131);
     CHECK(meta.ch1Max == 137 && meta.ch1Min == 134);
     CHECK(meta.hwOffset0 == 210 && meta.hwOffset1 == 200);
+    CHECK(meta.channel[0].maxRaw == 133 && meta.channel[0].minRaw == 131);
+    CHECK(meta.channel[0].cycleCount == 4u);
+    CHECK(meta.channel[0].cycleTotalSamples == 400u);
+    CHECK(meta.channel[0].cyclePulseSamples == 200u);
+    CHECK(meta.channel[0].cycleLowSamples == 0u);
+    CHECK(meta.channel[0].levelValid);
+    CHECK(meta.channel[0].pulseLevel);
+    CHECK(meta.channel[0].highLevel == 200 && meta.channel[0].lowLevel == 40);
+    CHECK(meta.channel[0].riseSamples == 10u && meta.channel[0].fallSamples == 12u);
+    CHECK(meta.channel[0].accSquare == 123456789ULL);
+    CHECK(meta.channel[0].accMean == 1009u);
+    CHECK(meta.channel[1].maxRaw == 137 && meta.channel[1].minRaw == 134);
+    CHECK(meta.channel[1].cycleCount == 5u);
+    CHECK(meta.channel[1].cycleTotalSamples == 500u);
+    CHECK(meta.channel[1].levelValid);
+    CHECK(!meta.channel[1].pulseLevel);
+    CHECK(meta.channel[1].highLevel == 190 && meta.channel[1].lowLevel == 60);
+    CHECK(meta.channel[1].accMean == 2000u);
     CHECK(decodedSampleCount(meta, limitSamples, 2) == 65536u);
     CHECK(decodedSampleCount(meta, 1000, 2) == 1000u);
 
