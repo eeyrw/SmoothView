@@ -2917,6 +2917,9 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             }
             pendingViewSpanX_ = 0.0;
             pendingAutoFit_ = false;
+            if (autoRangePending_ && readyVersion >= autoRangeVersion_) {
+                autoRangePending_ = false;
+            }
             fftAutoView_ = true;
         }
         if (pendingVerticalFit_ && readyVersion >= pendingVerticalFitVersion_) {
@@ -2957,6 +2960,7 @@ bool App::pollCaptureResult(uint64_t nowNs) {
     }
     sourceError_ = error.empty() ? "capture failed" : error;
     triggerWaiting_ = false;
+    autoRangePending_ = false;
     running_ = false;
     forceRecapture_ = false;
     SDL_Log("SmoothView: capture source error: %s", sourceError_.c_str());
@@ -3451,6 +3455,11 @@ void App::autoSet() {
     if (!capture_ || !captureSource_ || capture_->channels.empty()) {
         return;
     }
+    // Ignore repeated presses while the current auto-range recapture is still
+    // pending; otherwise the second pass measures the previous, coarser frame.
+    if (autoRangePending_) {
+        return;
+    }
 
     const double oldDuration = std::max(capture_->duration(), 1e-9);
     const double oldRate = std::max(capture_->sampleRate, 1.0);
@@ -3518,6 +3527,9 @@ void App::autoSet() {
         }
         const double span = std::max(0.0, m.maximum - m.minimum);
         const double center = (m.maximum + m.minimum) * 0.5;
+        const uint16_t currentMv = request_.channels[ch].vdivMv
+                                       ? request_.channels[ch].vdivMv
+                                       : (request_.vdivMv ? request_.vdivMv : 1000);
         uint16_t chosenMv = kCaptureVdivChoicesMv[0];
         for (uint16_t mv : kCaptureVdivChoicesMv) {
             const double voltsPerDiv = static_cast<double>(mv) / 1000.0;
@@ -3527,6 +3539,23 @@ void App::autoSet() {
                 break;
             }
             chosenMv = mv; // fall back to the largest scale
+        }
+        // Hysteresis: if the current gear already fits comfortably and is
+        // reasonably utilized, don't jump to a more sensitive gear on a repeat
+        // press just because coarse-quantized min/max moved slightly. Smaller
+        // gears are only selected when the signal fills at least ~30% of the
+        // current range; a much smaller signal still autoscales down.
+        if (chosenMv < currentMv) {
+            const double currentDiv = static_cast<double>(currentMv) / 1000.0;
+            const double currentCapacity = kScreenDivs * currentDiv;
+            const bool currentFits =
+                span <= currentCapacity &&
+                std::abs(center) <= kMaxCenterDivs * currentDiv;
+            const bool reasonablyUtilized =
+                currentCapacity > 0.0 && span >= 0.30 * currentCapacity;
+            if (currentFits && reasonablyUtilized) {
+                chosenMv = currentMv;
+            }
         }
         const double voltsPerCount =
             static_cast<double>(chosenMv) * 10.0 / 235.0 / 1000.0;
@@ -3547,6 +3576,8 @@ void App::autoSet() {
     pendingAutoFitVersion_ = configVersion_;
     pendingAutoFit_ = true;
     pendingViewSpanX_ = 0.0;
+    autoRangePending_ = true;
+    autoRangeVersion_ = configVersion_;
     fftAutoView_ = true;
     spectrumDirty_ = true;
 }

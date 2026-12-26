@@ -307,6 +307,8 @@ private:
     uint64_t pendingViewSpanVersion_ = 0;
     uint64_t pendingVerticalFitVersion_ = 0;
     bool pendingVerticalFit_ = false;
+    bool autoRangePending_ = false;
+    uint64_t autoRangeVersion_ = 0;
     bool autoTimebasePending_ = false;
     uint64_t autoTimebaseDeadlineNs_ = 0;
 
