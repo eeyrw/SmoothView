@@ -1373,8 +1373,13 @@ void App::drawCanvas(const Layout& layout, uint64_t /*nowNs*/) {
                                  formatDbValue(spectrum_.peakDbv, 1, true)
                            : "Hann";
         } else {
-            xReadout = "X  " + formatSi(view_.spanX() / 10.0, "s", 3) + " / div";
-            yReadout = "Y  " + formatSi(view_.spanY() / 8.0, "V", 3) + " / div";
+            // Report the actual major-grid spacing, not span/10 or span/8:
+            // makeTicks snaps major lines to clean 1/2/5 steps. Minor lines are
+            // 1/4 (step 2×10^n) or 1/5 of this major division.
+            const AxisTicks xt = makeTicks(view_.xMin, view_.xMax, 10);
+            const AxisTicks yt = makeTicks(view_.yMin, view_.yMax, 8);
+            xReadout = "X " + formatSi(xt.majorStep, "s", 3) + " / div (major)";
+            yReadout = "Y " + formatSi(yt.majorStep, "V", 3) + " / div (major)";
         }
         drawText(xReadout, cursorX, cy + 0.5f, readoutStyle);
         cursorX += backend_.measureText(xReadout, readoutStyle).x + 16.0f;
@@ -1486,12 +1491,11 @@ void App::drawAxesAndGrid(const Layout& layout) {
         return;
     }
 
-    // One independent ruler per visible channel. Each ruler labels the actual
-    // signal voltage (display coordinate minus channel offset), so its zero
-    // tick aligns with the channel's zero sample even after moving the trace.
+    // One independent ruler per visible channel. Tick marks align with the
+    // actual major horizontal grid lines; each label is converted into that
+    // channel's own voltage (grid voltage minus channel offset), so the top
+    // Y .../div (major) applies to every ruler while the readings stay true.
     const size_t rulerCount = rulers.size();
-    const int targetTicks =
-        static_cast<int>(std::clamp<size_t>(9 - std::min<size_t>(rulerCount, 4), 5, 8));
     for (size_t ruler = 0; ruler < rulerCount; ++ruler) {
         const int index = rulers[ruler];
         if (!capture_ || index < 0 ||
@@ -1514,28 +1518,53 @@ void App::drawAxesAndGrid(const Layout& layout) {
 
         const double channelMin = view_.yMin - channel.offset;
         const double channelMax = view_.yMax - channel.offset;
-        const AxisTicks channelTicks = makeTicks(channelMin, channelMax, targetTicks);
         const double channelMaxAbs =
             std::max(std::fabs(channelMin), std::fabs(channelMax));
-        for (double v : channelTicks.major) {
-            const float y =
-                static_cast<float>(view_.yForVoltage(v + channel.offset, plot));
+        const float zeroY = static_cast<float>(view_.yForVoltage(channel.offset, plot));
+        const bool zeroInLabelArea =
+            zeroY > plot.y + 25.0f && zeroY <= plot.bottom() + 1.0f;
+        const double nearestMajorIndex = std::round(channel.offset / yt.majorStep);
+        const double nearestGridVoltage = nearestMajorIndex * yt.majorStep;
+        const bool zeroOnGrid =
+            std::fabs(channel.offset - nearestGridVoltage) < yt.majorStep * 1e-6;
+        const float nearestGridY =
+            static_cast<float>(view_.yForVoltage(nearestGridVoltage, plot));
+        const bool zeroNeedsMarker = !zeroOnGrid && zeroInLabelArea;
+        const bool replaceNearGridLabel =
+            zeroNeedsMarker && std::fabs(nearestGridY - zeroY) < 18.0f;
+        bool zeroLabelDrawn = false;
+        for (double gridVoltage : yt.major) {
+            const float y = static_cast<float>(view_.yForVoltage(gridVoltage, plot));
             if (y < plot.y - 1.0f || y > plot.bottom() + 1.0f) {
                 continue;
             }
-            const bool isZero = std::fabs(v) < channelTicks.majorStep * 1e-6;
+            const double channelVoltage = gridVoltage - channel.offset;
+            const bool isZero = std::fabs(channelVoltage) < yt.majorStep * 1e-6;
             backend_.drawLine({column.x, y}, {column.x + 4.5f, y},
                               channel.color.withAlpha(emphasized ? 0.85f : 0.55f), 1.0f);
             if (y < plot.y + 25.0f) {
                 continue; // channel header occupies the top of the ruler
             }
+            if (replaceNearGridLabel &&
+                std::fabs(gridVoltage - nearestGridVoltage) < yt.majorStep * 1e-6) {
+                continue;
+            }
             const std::string label =
-                formatTickValue(v, channelTicks.majorStep, channelMaxAbs, false);
+                formatTickValue(channelVoltage, yt.majorStep, channelMaxAbs, false);
             const Color labelColor = isZero ? channel.color
                                             : channel.color.withAlpha(emphasized ? 0.92f : 0.74f);
             drawText(label, column.x + 7.0f, y,
                      mono(9.4f, labelColor, isZero ? FontWeight::Bold : FontWeight::Medium,
                           HAlign::Left, VAlign::Middle));
+            zeroLabelDrawn = zeroLabelDrawn || isZero;
+        }
+
+        // Offset is usually not an exact multiple of the major grid step; add
+        // an explicit coloured 0 V marker so the zero reference stays visible.
+        if (zeroNeedsMarker && !zeroLabelDrawn) {
+            backend_.drawLine({column.x, zeroY}, {column.x + 6.0f, zeroY}, channel.color, 1.5f);
+            drawText("0 V", column.x + 7.0f, zeroY,
+                     mono(9.4f, channel.color, FontWeight::Bold, HAlign::Left, VAlign::Middle));
         }
     }
 }
