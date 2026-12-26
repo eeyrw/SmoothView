@@ -547,7 +547,8 @@ void testOverviewDragAndResize() {
     const float viewportCenter =
         plot.x + static_cast<float>((zoomXMin + zoomXMax) * 0.5 / duration) * plot.w;
 
-    // Drag the overview window 100 px to the right: the view pans left in time.
+    // Drag the overview window 100 px to the right: the highlighted window
+    // and visible time range follow the pointer (view moves later in time).
     {
         sv::AppOptions options;
         options.screenshotFrames = 3;
@@ -566,8 +567,8 @@ void testOverviewDragAndResize() {
         const ScenarioResult r = runScenario("08_overview_drag", std::move(options));
         const double expectedShift = 100.0 / plot.w * duration;
         CHECK_NEAR(std::abs(r.state.view.spanX()), zoomSpan, 1e-9);
-        CHECK_NEAR(r.state.view.xMin, zoomXMin - expectedShift, 1e-9);
-        CHECK_NEAR(r.state.view.xMax, zoomXMax - expectedShift, 1e-9);
+        CHECK_NEAR(r.state.view.xMin, zoomXMin + expectedShift, 1e-9);
+        CHECK_NEAR(r.state.view.xMax, zoomXMax + expectedShift, 1e-9);
         CHECK_NEAR(r.state.view.spanY(), baseView.spanY(), 1e-9);
     }
 
@@ -928,7 +929,7 @@ void testFeatureControlsAndFft() {
         const double expectedShift = 120.0 / plot.w * captureDuration;
         CHECK(r.state.captureDuration > newSpan * 1.5);
         CHECK_NEAR(r.state.view.spanX(), newSpan, 1e-9);
-        CHECK_NEAR(r.state.view.xMin, centeredMin - expectedShift, 1e-6);
+        CHECK_NEAR(r.state.view.xMin, centeredMin + expectedShift, 1e-6);
         CHECK_NEAR(r.state.view.xMax, r.state.view.xMin + newSpan, 1e-6);
     }
 

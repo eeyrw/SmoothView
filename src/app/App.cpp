@@ -4006,8 +4006,10 @@ void App::handleMouseMotion(const SDL_MouseMotionEvent& event) {
     }
     case DragMode::OverviewMove: {
         const double dt = static_cast<double>(dx) / std::max(1.0f, layout.overview.w) * duration;
-        view_.xMin = dragStartView_.xMin - dt;
-        view_.xMax = dragStartView_.xMax - dt;
+        // The highlighted window follows the pointer: dragging right moves the
+        // visible time window later in the capture.
+        view_.xMin = dragStartView_.xMin + dt;
+        view_.xMax = dragStartView_.xMax + dt;
         clampView();
         statsDirty_ = true;
         break;
