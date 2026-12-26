@@ -18,6 +18,12 @@ struct Channel {
     /// Vertical display offset in volts. Sample data itself is stored without offset.
     double offset = 0.0;
 
+    /// Hardware ADC input-range over-range indicators, following DSView's
+    /// raw-code reference window [ref_min=10, ref_max=245]. Low raw codes are
+    /// the positive/high rail; high raw codes are the negative/low rail.
+    bool outOfRangeHigh = false;
+    bool outOfRangeLow = false;
+
     /// Sample values in volts.
     std::vector<float> samples;
 };

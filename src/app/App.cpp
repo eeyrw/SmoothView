@@ -437,10 +437,14 @@ AppDebugState App::debugState() const {
         state.channelOffsets.reserve(capture_->channels.size());
         state.channelEnabled.reserve(capture_->channels.size());
         state.channelNames.reserve(capture_->channels.size());
+        state.channelOutOfRangeHigh.reserve(capture_->channels.size());
+        state.channelOutOfRangeLow.reserve(capture_->channels.size());
         for (const Channel& channel : capture_->channels) {
             state.channelOffsets.push_back(channel.offset);
             state.channelEnabled.push_back(channel.enabled);
             state.channelNames.push_back(channel.name);
+            state.channelOutOfRangeHigh.push_back(channel.outOfRangeHigh);
+            state.channelOutOfRangeLow.push_back(channel.outOfRangeLow);
         }
         state.channelMeasurements = channelMeasurements_;
     }
@@ -1162,6 +1166,12 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
     drawText(name, titleX, titleCy, titleStyle);
     const float nameW = backend_.measureText(name, titleStyle).x;
 
+    if (enabled && (channel.outOfRangeHigh || channel.outOfRangeLow) &&
+        titleX + nameW + 42.0f < row.right() - 16.0f) {
+        drawCaps("CLIP", titleX + nameW + 8.0f, titleCy + 0.5f, 7.4f, theme::danger,
+                 FontWeight::Bold, HAlign::Left, VAlign::Middle, 0.8f);
+    }
+
     const int hardwareChannel = channel.name == "CH0" ? 0
                                 : (channel.name == "CH1" ? 1 : -1);
     if (hardwareChannel >= 0) {
@@ -1838,6 +1848,7 @@ void App::drawPlot(const Layout& layout) {
 
     backend_.pushClip(plot.inset(1.0f));
     drawWaveforms(layout);
+    drawRangeWarnings(layout);
     drawTriggerOverlay(layout);
     drawHoverOverlay(layout);
     backend_.popClip();
@@ -1893,6 +1904,88 @@ void App::drawWaveforms(const Layout& layout) {
     if (selected_ >= 0 && selected_ < static_cast<int>(capture_->channels.size())) {
         drawOne(selected_, true, hoveredChannel_ == selected_);
     }
+}
+
+void App::drawRangeWarnings(const Layout& layout) {
+    if (!capture_ || plotMode_ != PlotMode::Time) {
+        return;
+    }
+    const Rect& plot = layout.plot;
+    std::vector<std::string> highNames;
+    std::vector<std::string> lowNames;
+    bool highCanIncrease = false;
+    bool lowCanIncrease = false;
+    constexpr uint16_t kMaxVdiv = kCaptureVdivChoicesMv[
+        sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]) - 1];
+    for (const Channel& channel : capture_->channels) {
+        if (!channel.enabled || (!channel.outOfRangeHigh && !channel.outOfRangeLow)) {
+            continue;
+        }
+        const int hw = channel.name == "CH0" ? 0 : (channel.name == "CH1" ? 1 : -1);
+        uint16_t vdiv = 0;
+        if (hw >= 0) {
+            vdiv = request_.channels[hw].vdivMv;
+            if (vdiv == 0) {
+                vdiv = request_.vdivMv ? request_.vdivMv : 1000;
+            }
+        }
+        const bool canIncrease = hw >= 0 && vdiv < kMaxVdiv;
+        if (channel.outOfRangeHigh) {
+            highNames.push_back(channel.name);
+            highCanIncrease = highCanIncrease || canIncrease;
+        }
+        if (channel.outOfRangeLow) {
+            lowNames.push_back(channel.name);
+            lowCanIncrease = lowCanIncrease || canIncrease;
+        }
+    }
+    if (highNames.empty() && lowNames.empty()) {
+        return;
+    }
+
+    const float bandH = std::max(22.0f, plot.h * 0.038f);
+    auto drawBand = [&](bool highSide, const std::vector<std::string>& names,
+                        bool canIncrease) {
+        if (names.empty()) {
+            return;
+        }
+        const Rect band{plot.x + 1.0f,
+                        highSide ? plot.y + 1.0f : plot.bottom() - bandH - 1.0f,
+                        plot.w - 2.0f, bandH};
+        backend_.fillRect(band, theme::danger.withAlpha(0.16f));
+        backend_.fillRect({band.x,
+                           highSide ? band.bottom() - 1.0f : band.y,
+                           band.w, 1.0f},
+                          theme::danger.withAlpha(0.55f));
+
+        std::string joined;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i > 0) {
+                joined += ", ";
+            }
+            joined += names[i];
+        }
+        std::string label = joined + (highSide ? " HIGH" : " LOW") + " OUT OF RANGE";
+        if (canIncrease) {
+            label += "  \xC2\xB7  CLICK TO RAISE INPUT RANGE";
+        } else {
+            label += "  \xC2\xB7  AT MAX INPUT RANGE";
+        }
+        const TextStyle style = mono(9.4f, Color::fromHex(0xFFB0B0), FontWeight::SemiBold,
+                                     HAlign::Left, VAlign::Middle);
+        const float textW = backend_.measureText(label, style).x;
+        const float pillW = textW + 16.0f;
+        const float pillH = 18.0f;
+        const Rect pill{plot.right() - 10.0f - pillW, band.centerY() - pillH * 0.5f,
+                        pillW, pillH};
+        backend_.fillRoundedRect(pill, 3.0f, Color::fromHex(0x16080A, 245));
+        drawText(label, pill.x + 8.0f, pill.centerY() + 0.5f, style);
+        if (canIncrease) {
+            addTarget(Action::FixClippedRange, pill);
+        }
+    };
+    drawBand(true, highNames, highCanIncrease);
+    drawBand(false, lowNames, lowCanIncrease);
 }
 
 void App::drawTriggerOverlay(const Layout& layout) {
@@ -3133,6 +3226,49 @@ void App::setTriggerLevelToSignal() {
     markConfigChanged(true);
 }
 
+void App::fixClippedRanges() {
+    if (!capture_) {
+        return;
+    }
+    constexpr size_t kChoiceCount =
+        sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]);
+    bool changed = false;
+    for (const Channel& channel : capture_->channels) {
+        if (!channel.enabled ||
+            (!channel.outOfRangeHigh && !channel.outOfRangeLow)) {
+            continue;
+        }
+        const int hw = channel.name == "CH0" ? 0 : (channel.name == "CH1" ? 1 : -1);
+        if (hw < 0) {
+            continue;
+        }
+        uint16_t current = request_.channels[hw].vdivMv;
+        if (current == 0) {
+            current = request_.vdivMv ? request_.vdivMv : 1000;
+        }
+        size_t index = kChoiceCount;
+        for (size_t i = 0; i < kChoiceCount; ++i) {
+            if (kCaptureVdivChoicesMv[i] == current) {
+                index = i;
+                break;
+            }
+        }
+        if (index >= kChoiceCount - 1) {
+            continue;
+        }
+        const uint16_t next = kCaptureVdivChoicesMv[index + 1];
+        request_.channels[hw].vdivMv = next;
+        if (hw == 0) {
+            request_.vdivMv = next;
+        }
+        lastAutoVdivMv_[hw] = 0;
+        changed = true;
+    }
+    if (changed) {
+        markConfigChanged(true);
+    }
+}
+
 bool App::triggerSourceUsable(TriggerSource source) const {
     const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
     return triggerSourceMatchesChannels(source, mask);
@@ -4192,6 +4328,9 @@ void App::activateTarget(const HitTarget& target) {
     }
     case Action::AutoTriggerLevel:
         setTriggerLevelToSignal();
+        break;
+    case Action::FixClippedRange:
+        fixClippedRanges();
         break;
     case Action::AdjustHoldoff: {
         const int64_t delta = static_cast<int64_t>(target.channel) * 100'000LL; // 100 us steps

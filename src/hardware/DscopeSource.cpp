@@ -766,16 +766,31 @@ struct DscopeSource::Impl {
             }
             const int zero0 = metadata.hwOffset0;
             const int zero1 = metadata.hwOffset1;
+            bool high0 = false, low0 = false, high1 = false, low1 = false;
             for (uint64_t i = 0; i < sampleCount; ++i) {
                 const size_t base = static_cast<size_t>(byteOffset + 2 * i);
                 const int raw0 = data[base];
                 const int raw1 = data[base + 1];
+                if (raw0 < kRefMin) {
+                    high0 = true;
+                } else if (raw0 > kRefMax) {
+                    low0 = true;
+                }
+                if (raw1 < kRefMin) {
+                    high1 = true;
+                } else if (raw1 > kRefMax) {
+                    low1 = true;
+                }
                 // DSView conversion: (hw_offset - raw) * vdiv * 10 / (ref_max-ref_min).
                 capture->channels[0].samples[static_cast<size_t>(i)] = static_cast<float>(
                     (zero0 - raw0) * voltageScaleVoltsPerCount(currentVdiv[0]));
                 capture->channels[1].samples[static_cast<size_t>(i)] = static_cast<float>(
                     (zero1 - raw1) * voltageScaleVoltsPerCount(currentVdiv[1]));
             }
+            capture->channels[0].outOfRangeHigh = high0;
+            capture->channels[0].outOfRangeLow = low0;
+            capture->channels[1].outOfRangeHigh = high1;
+            capture->channels[1].outOfRangeLow = low1;
         } else {
             const int active = (channelMask & 0x01u) ? 0 : 1;
             capture->channels.resize(1);
@@ -789,11 +804,19 @@ struct DscopeSource::Impl {
             channel.samples.resize(static_cast<size_t>(sampleCount));
             const int zero = active == 0 ? metadata.hwOffset0 : metadata.hwOffset1;
             const float scale = voltageScaleVoltsPerCount(currentVdiv[active]);
+            bool high = false, low = false;
             for (uint64_t i = 0; i < sampleCount; ++i) {
                 const int raw = data[static_cast<size_t>(byteOffset + i)];
+                if (raw < kRefMin) {
+                    high = true;
+                } else if (raw > kRefMax) {
+                    low = true;
+                }
                 channel.samples[static_cast<size_t>(i)] =
                     static_cast<float>((zero - raw) * scale);
             }
+            channel.outOfRangeHigh = high;
+            channel.outOfRangeLow = low;
         }
         return capture;
     }

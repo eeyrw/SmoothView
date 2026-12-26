@@ -57,6 +57,8 @@ struct AppDebugState {
     std::vector<double> channelOffsets;
     std::vector<bool> channelEnabled;
     std::vector<std::string> channelNames;
+    std::vector<bool> channelOutOfRangeHigh;
+    std::vector<bool> channelOutOfRangeLow;
     std::vector<Measurements> channelMeasurements;
     Rect plot;
     /// Screen-space columns of the per-channel voltage rulers (time view).
@@ -131,6 +133,7 @@ private:
         SetTriggerSlope,
         AdjustTriggerLevel,
         AutoTriggerLevel,
+        FixClippedRange,
         AdjustHoldoff,
         AdjustMargin
     };
@@ -194,6 +197,7 @@ private:
     void drawPlot(const Layout& layout);
     void drawAxesAndGrid(const Layout& layout);
     void drawWaveforms(const Layout& layout);
+    void drawRangeWarnings(const Layout& layout);
     void drawTriggerOverlay(const Layout& layout);
     void drawHoverOverlay(const Layout& layout);
     void drawFftPlot(const Layout& layout);
@@ -260,6 +264,7 @@ private:
     int triggerSignalChannelIndex() const;
     double suggestedTriggerLevel() const;
     void setTriggerLevelToSignal();
+    void fixClippedRanges();
     bool triggerSourceUsable(TriggerSource source) const;
     void stepChannelVdiv(int channel, int direction);
 

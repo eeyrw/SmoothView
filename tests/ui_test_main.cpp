@@ -783,6 +783,51 @@ void testMultiChannelMeasurements() {
     }
 }
 
+void testRangeWarnings() {
+    // DSView-style raw over-range flags render top (high) / bottom (low)
+    // translucent red bands, channel CLIP badges and debug state flags.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        auto clipped = fake->makeCapture();
+        clipped->channels[0].outOfRangeHigh = true;
+        clipped->channels[1].outOfRangeLow = true;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = clipped;
+        options.screenshotFrames = 3;
+        const ScenarioResult r = runScenario("49_range_warning", std::move(options));
+        CHECK(r.state.channelOutOfRangeHigh.size() == 2);
+        CHECK(r.state.channelOutOfRangeLow.size() == 2);
+        if (r.state.channelOutOfRangeHigh.size() == 2) {
+            CHECK(r.state.channelOutOfRangeHigh[0]);
+            CHECK(!r.state.channelOutOfRangeHigh[1]);
+            CHECK(!r.state.channelOutOfRangeLow[0]);
+            CHECK(r.state.channelOutOfRangeLow[1]);
+        }
+    }
+
+    // Clicking the warning label raises the clipped channel's hardware input
+    // range by one step and recaptures.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        auto clipped = fake->makeCapture();
+        clipped->channels[0].outOfRangeHigh = true;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = clipped;
+        options.captureRequest.channels[0].vdivMv = 1000;
+        options.captureRequest.channels[1].vdivMv = 1000;
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 1300.0f, 132.0f); // top warning pill
+        const ScenarioResult r = runScenario("50_range_warning_fix", std::move(options));
+        CHECK(r.state.request.channels[0].vdivMv == 2000);
+        CHECK(r.state.request.channels[1].vdivMv == 1000);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channels[0].vdivMv == 2000);
+        CHECK(fake->acquireCount.load() >= 1);
+    }
+}
+
 void testOverviewDragAndResize() {
     const ScenarioResult baseline = runScenario("tmp_baseline", {});
     const sv::Rect plot = baseline.state.plot;
@@ -1425,6 +1470,7 @@ int main() {
     testVoltageRulersAndAcCoupling();
     testVdivControlsAndTimebaseLimit();
     testMultiChannelMeasurements();
+    testRangeWarnings();
     testOverviewDragAndResize();
     testTransportAndChannelButtons();
     testFitAndHover();
