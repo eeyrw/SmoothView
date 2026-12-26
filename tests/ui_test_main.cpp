@@ -1185,6 +1185,156 @@ void testFeatureControlsAndFft() {
         CHECK(!r.state.triggerDragActive);
     }
 
+    // Hiding CH1 with the eye icon is display-only: hardware still samples it,
+    // so trigger AUTO LVL for a CH1 trigger must still use CH1's midpoint
+    // (0.1 V here), not the visible CH0 square midpoint (1.0 V).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.captureRequest.trigger.source = sv::TriggerSource::Ch1;
+        options.captureRequest.trigger.levelVolts = 1.5;
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 26.0f, 207.0f);  // hide CH1 (eye)
+        click(options.scheduledInputs, 2, 257.0f, 318.0f); // TRIGGER AUTO LVL
+        const ScenarioResult r = runScenario("54_trigger_hidden_channel_auto_lvl", std::move(options));
+        CHECK(r.state.channelEnabled.size() == 2);
+        CHECK(!r.state.channelEnabled[1]);
+        CHECK(r.state.triggerChannel == 1);
+        CHECK_NEAR(r.state.request.trigger.levelVolts, 0.1, 0.02);
+    }
+
+    // Switching dual -> single CH1 must preserve CH1's display offset by name
+    // (the CH1 capture channel moves from index 1 to index 0).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 6;
+        const float rulerX = 1358.0f + 91.5f;
+        options.scheduledInputs = {
+            {1, mouseMotion(rulerX, 400.0f)},
+            {1, mouseButton(true, rulerX, 400.0f)},
+            {1, mouseMotion(rulerX, 430.0f)},
+            {1, mouseMotion(rulerX, 460.0f)},
+            {2, mouseButton(false, rulerX, 460.0f)},
+        };
+        click(options.scheduledInputs, 3, 738.0f, 29.0f); // ACQ CH1
+        const ScenarioResult r = runScenario("55_single_ch1_preserves_offset", std::move(options));
+        CHECK(r.state.request.channelMask == 0x02u);
+        CHECK(r.state.channelNames.size() == 1);
+        CHECK(r.state.channelNames.size() == 1 && r.state.channelNames[0] == "CH1");
+        CHECK(r.state.channelOffsets.size() == 1);
+        if (!r.state.channelOffsets.empty()) {
+            CHECK(r.state.channelOffsets[0] < -0.1);
+        }
+    }
+
+    // Selecting CH1 before AUTO uses CH1 as the auto trigger channel and the
+    // trigger overlay/colour/offset index follows autoChannel.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 12;
+        options.screenshotDelayMs = 350;
+        click(options.scheduledInputs, 1, 90.0f, 207.0f); // select CH1 row
+        click(options.scheduledInputs, 2, 1211.0f, 94.0f); // AUTO header button
+        const ScenarioResult r = runScenario("56_auto_ch1_trigger_channel", std::move(options));
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Auto);
+        CHECK(r.state.request.trigger.autoChannel == 1);
+        CHECK(r.state.triggerChannel == 1);
+    }
+
+    // Manually selecting AUTO trigger source while CH1 is selected targets
+    // CH1's auto-trigger channel instead of silently staying on CH0.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 90.0f, 207.0f); // select CH1
+        click(options.scheduledInputs, 2, 40.0f, 348.0f);  // trigger source AUTO
+        const ScenarioResult r = runScenario("57_manual_auto_trigger_channel", std::move(options));
+        CHECK(r.state.request.trigger.source == sv::TriggerSource::Auto);
+        CHECK(r.state.request.trigger.autoChannel == 1);
+        CHECK(r.state.triggerChannel == 1);
+    }
+
+    // A pending debounced smart-timebase recapture must not fire after the
+    // user explicitly resets the view (double-click / R / FIT X).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        options.screenshotDelayMs = 400;
+        const float ax = plot.x + plot.w * 0.55f;
+        const float ay = plot.y + plot.h * 0.40f;
+        options.scheduledInputs = {
+            {1, mouseMotion(ax, ay)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {2, keyEvent('r', true)},
+            {2, keyEvent('r', false)},
+        };
+        const ScenarioResult r = runScenario("58_reset_cancels_timebase", std::move(options));
+        CHECK(fake->acquireCount.load() == 0);
+        CHECK(r.state.captureId == 3000);
+        CHECK_NEAR(r.state.view.spanX(), 0.008192, 1e-9);
+    }
+
+    // Trigger-position dragging must scale with the visible time span so the
+    // marker follows the pointer when horizontally zoomed in.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 5;
+        const float cx = plot.x + plot.w * 0.5f;
+        const float cy = plot.y + plot.h * 0.4f;
+        const float markerY = plot.y + 8.0f;
+        options.scheduledInputs = {
+            {1, mouseMotion(cx, cy)},
+            {1, mouseWheel(cx, cy, 1.0f)},
+            {1, mouseWheel(cx, cy, 1.0f)},
+            {2, mouseMotion(cx, markerY)},
+            {2, mouseButton(true, cx, markerY)},
+            {2, mouseMotion(cx + 50.0f, markerY)},
+            {2, mouseMotion(cx + 100.0f, markerY)},
+            {3, mouseButton(false, cx + 100.0f, markerY)},
+        };
+        const ScenarioResult r = runScenario("59_trigger_position_zoom_drag", std::move(options));
+        const double zoom = std::pow(0.86, 2.0);
+        const int expected = 50 + static_cast<int>(
+                                      std::lround(100.0 / static_cast<double>(plot.w) * zoom * 100.0));
+        CHECK(r.state.request.trigger.positionPercent == expected);
+    }
+
+    // Single pressed while a continuous capture is already in flight must
+    // still perform a fresh single capture (stale in-flight frame cannot clear
+    // forceRecapture).
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->acquireDelayMs = 80;
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        options.screenshotDelayMs = 450;
+        click(options.scheduledInputs, 1, 1436.0f, 29.0f); // Run
+        click(options.scheduledInputs, 4, 1343.0f, 29.0f); // Single while in flight
+        const ScenarioResult r = runScenario("60_single_inflight_fresh", std::move(options));
+        CHECK(!r.state.running);
+        CHECK(fake->acquireCount.load() >= 2);
+        CHECK(r.state.captureId == 3000u + static_cast<uint64_t>(fake->acquireCount.load()));
+    }
+
     // FFT: click the FFT header button (1275, 94); spectrum of the 2 kHz test
     // square must peak near 2 kHz; wheel zoom changes fftView frequency span.
     {

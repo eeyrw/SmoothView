@@ -478,6 +478,7 @@ AppDebugState App::debugState() const {
     state.autoHorizontal = autoHorizontal_;
     state.autoVertical = autoVertical_;
     state.autoSteps = static_cast<int>(autoStepCount_);
+    state.triggerChannel = triggerChannelIndex();
     state.triggerDragActive =
         dragMode_ == DragMode::TriggerLevel || dragMode_ == DragMode::TriggerPosition;
     return state;
@@ -2876,11 +2877,13 @@ void App::drawChip(const Rect& rect, std::string_view label, Color dotColor, Col
 // ---------------------------------------------------------------------------
 
 void App::copyDisplayState(const Capture& from, Capture& to) const {
-    const size_t count = std::min(from.channels.size(), to.channels.size());
-    for (size_t i = 0; i < count; ++i) {
-        if (from.channels[i].name == to.channels[i].name) {
-            to.channels[i].enabled = from.channels[i].enabled;
-            to.channels[i].offset = from.channels[i].offset;
+    for (Channel& target : to.channels) {
+        for (const Channel& source : from.channels) {
+            if (source.name == target.name) {
+                target.enabled = source.enabled;
+                target.offset = source.offset;
+                break;
+            }
         }
     }
 }
@@ -3127,6 +3130,12 @@ void App::markConfigChanged(bool recapture) {
     if (!recapture) {
         return;
     }
+    if (triggerWaiting_) {
+        // New trigger/config settings invalidate the old wait state; an in
+        // flight timeout carries the old version and will be ignored.
+        triggerWaiting_ = false;
+        nextAcquireNs_ = 0;
+    }
     const uint64_t now = SDL_GetTicksNS();
     if (running_) {
         const uint64_t target = now + 30'000'000ULL;
@@ -3205,9 +3214,15 @@ Viewport& App::activeView() { return plotMode_ == PlotMode::Fft ? fftView_ : vie
 const Viewport& App::activeView() const { return plotMode_ == PlotMode::Fft ? fftView_ : view_; }
 
 int App::triggerChannelIndex() const {
-    if (request_.trigger.source == TriggerSource::Ch1 && capture_ &&
-        capture_->channels.size() > 1) {
-        return 1;
+    int wanted = 0;
+    if (request_.trigger.source == TriggerSource::Ch1) {
+        wanted = 1;
+    } else if (request_.trigger.source == TriggerSource::Auto &&
+               request_.trigger.autoChannel == 1) {
+        wanted = 1;
+    }
+    if (capture_ && wanted < static_cast<int>(capture_->channels.size())) {
+        return wanted;
     }
     return 0;
 }
@@ -3234,7 +3249,10 @@ int App::triggerSignalChannelIndex() const {
     const std::string wantedName = wantedHardware == 0 ? "CH0" : "CH1";
     for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
         const Channel& channel = capture_->channels[static_cast<size_t>(i)];
-        if (channel.enabled && channel.name == wantedName) {
+        // Display visibility (eye icon) only hides the trace; the hardware
+        // still captures this channel, so trigger measurements/auto-level
+        // must use the hardware trigger channel even when hidden.
+        if (channel.name == wantedName) {
             return i;
         }
     }
@@ -4106,6 +4124,8 @@ void App::evaluateAuto() {
 
 void App::fitX() {
     cancelAuto();
+    autoTimebasePending_ = false;
+    autoTimebaseDeadlineNs_ = 0;
     if (plotMode_ == PlotMode::Fft) {
         if (spectrum_.valid) {
             fftView_.xMin = 0.0;
@@ -4167,6 +4187,8 @@ void App::fitY(bool visibleOnly) {
 
 void App::resetView() {
     cancelAuto();
+    autoTimebasePending_ = false;
+    autoTimebaseDeadlineNs_ = 0;
     if (plotMode_ == PlotMode::Fft) {
         fftAutoView_ = true;
         recomputeSpectrum();
@@ -4596,6 +4618,10 @@ void App::activateTarget(const HitTarget& target) {
     }
     case Action::SingleShot:
         cancelAuto();
+        // Bump the config version so a capture that was already in flight for
+        // the previous continuous run cannot satisfy Single and clear
+        // forceRecapture_; Single always ends with a fresh acquisition.
+        ++configVersion_;
         running_ = false;
         forceRecapture_ = true;
         if (!isCaptureBusy()) {
@@ -4695,6 +4721,13 @@ void App::activateTarget(const HitTarget& target) {
             }
             cancelAuto();
             request_.trigger.source = source;
+            if (source == TriggerSource::Auto) {
+                const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+                const int hw = autoReferenceHardwareChannel();
+                if (hw >= 0 && hw < 2 && (mask & (1u << hw))) {
+                    request_.trigger.autoChannel = static_cast<uint8_t>(hw);
+                }
+            }
             markConfigChanged(true);
         }
         break;
@@ -5022,9 +5055,14 @@ void App::handleMouseMotion(const SDL_MouseMotionEvent& event) {
         break;
     }
     case DragMode::TriggerPosition: {
+        // positionPercent is a fraction of the full capture record, not of the
+        // currently visible time window. Scale pixel motion by viewSpan/duration
+        // so the marker tracks the pointer even when zoomed/panned in time.
+        const double pctPerPixel =
+            (view_.spanX() / std::max(duration, 1e-12)) * 100.0 /
+            static_cast<double>(std::max(1.0f, layout.plot.w));
         const int pct = dragStartTriggerPosition_ +
-                        static_cast<int>(std::lround(static_cast<double>(dx) /
-                                                     std::max(1.0f, layout.plot.w) * 100.0));
+                        static_cast<int>(std::lround(static_cast<double>(dx) * pctPerPixel));
         request_.trigger.positionPercent = std::clamp(pct, 1, 99);
         break;
     }

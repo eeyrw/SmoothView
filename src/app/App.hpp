@@ -60,6 +60,7 @@ struct AppDebugState {
     std::vector<bool> channelOutOfRangeHigh;
     std::vector<bool> channelOutOfRangeLow;
     std::vector<Measurements> channelMeasurements;
+    int triggerChannel = -1;
     Rect plot;
     /// Screen-space columns of the per-channel voltage rulers (time view).
     std::vector<Rect> rulerRects;

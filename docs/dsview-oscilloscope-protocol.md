@@ -393,7 +393,7 @@ vlen != 0
 
 参考代码 `get_measure()` 在状态有效时把 `ch0_acc_mean` 等累加（`!zero_branch` 时会把 `p1/p2/p3` 加到主值上）；之后 `receive_transfer()` 的显示侧再按 `hw_offset - acc_mean/sample_count` 计算均值电压。第一版只取出 `vlen`、`pkt_id`、`trig_offset`、`sample_divider`、`hw_offset[0..1]` 和少量状态位即可。
 
-SmoothView v0.7.12 的 `parseMetadata()` 已按上表解析两通道完整测量字段（`min/max`、`cyc_cnt/tlen/plen/llen`、`level_valid/plevel`、`high/low_level`、`cyc_rlen/flen`、`acc_square`、四路 `acc_mean` 累加、`hw_offset`），并在 `Channel::hardware*` 中保存周期（按 DSView `tfactor = (2/enabled)*1e9/samplerate` 换算）与周期数；闭环 Auto 用这些硬件状态判断周期、raw 削顶/接近满度与有效电平，软件/测试源则回退到波形测量。
+SmoothView v0.7.13 的 `parseMetadata()` 已按上表解析两通道完整测量字段（`min/max`、`cyc_cnt/tlen/plen/llen`、`level_valid/plevel`、`high/low_level`、`cyc_rlen/flen`、`acc_square`、四路 `acc_mean` 累加、`hw_offset`），并在 `Channel::hardware*` 中保存周期（按 DSView `tfactor = (2/enabled)*1e9/samplerate` 换算）与周期数；闭环 Auto 用这些硬件状态判断周期、raw 削顶/接近满度与有效电平，软件/测试源则回退到波形测量。
 
 ### 6.3 样本排列、长度与触发偏移
 
@@ -478,7 +478,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.7.12）
+## 9. SmoothView 硬件后端现状（v0.7.13）
 
 已实现并接入 UI 的部分：
 
@@ -521,7 +521,18 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 - 单通道：CH0 200 MSa/s × 2,000,000 点、100 MSa/s × 2,000,000 点、CH1 100 MSa/s × 1,000,000 点均正常；正常采集 COMB `0x6E` 保持 `0x03`（误写 `0x0D/0x0E` 会导致 200 MSa/s 奇偶采样点交错偏移）。
 - FFT：默认 25 MSa/s × 262144 点（Hann、FFTW3 float + 5-smooth 长度、最高 2,097,152 点）给出 1.00 kHz 基波和 3/5/7 次谐波，分辨率 95.37 Hz；单通道 200 MSa/s × 2,000,000 点分辨率约 100 Hz。支持 Hann/Hamming/Blackman/Rect 窗、实时功率平均与最强 3 个次峰标记。
 
-### 9.1 对照 DSView 的细节审查（v0.7.12）
+### 9.1 对照 DSView 的细节审查（v0.7.13）
+
+本轮触发与复杂状态机审计修复：
+
+- **Auto CH1 触发映射**：`triggerChannelIndex()` 之前只认 `CH1` 触发源，Auto 的 `autoChannel=1` 时触发线颜色/通道显示偏置/触发位置标记仍按 CH0 处理；现统一按 Auto 通道映射。
+- **隐藏通道触发测量**：眼睛图标只是隐藏显示，硬件仍采集该通道；`AUTO LVL` 之前在触发通道被隐藏时回退到其他可见通道计算中点。现触发源的硬件通道不再受显示显隐影响。
+- **单双通道切换显示状态**：`copyDisplayState()` 之前按索引配对通道，双通道切单通道 CH1 时 CH1 从索引 1 移到 0，导致显示偏置/显隐丢失；现按通道名匹配。
+- **手动 AUTO 触发通道**：手动点 `AUTO` 触发源时会把当前选中的硬件通道写入 `autoChannel`，不再固定 CH0。
+- **缩放后的触发位置拖拽**：`positionPercent` 是整条记录的比例，之前拖拽像素直接按 `dx / plot.w * 100%` 计算，在时间轴放大/平移后标记速度与鼠标不一致；现按 `viewSpan / duration` 缩放。
+- **Reset/FIT X 与智能时基竞态**：显式复位/适配时间轴时清除尚未触发的 120 ms 智能时基重采，避免刚重置又被旧缩放手势重配。
+- **WAITING 状态失效**：配置变化时立即清除旧触发等待状态并请求新配置，避免旧超时空包让界面停留在 `WAITING` 或延迟重试。
+- **Single 强制新帧**：连续采集在途时点 `Single` 会提升配置版本，使在途旧帧不能清除 `forceRecapture`，保证最终一定执行一帧新的单次采集。
 
 已补齐的差异：
 
@@ -529,7 +540,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 - **AUTO 状态机语义**：连续闭环每帧一步、硬件 `level_valid`/周期驱动水平步进、raw 削顶/接近满度驱动垂直升档、触发电平中点、结束/开始时触发源 `AUTO`、自动触发通道高半字节、10 s 超时与数据锁等价物（每帧只评估一次）均已实现；同时保留我们自己的硬件 offset 中点居中和 30% 粘性迟滞，后者比 DSView 原始 Auto 在自然噪声小信号上更稳定。
 - **重复采集轻量路径**：参数不变时不再每帧 sync/重配耦合，AC 建立时间只在实际切换时等待；稳态 25 MSa/s × 262144 点约 66–70 ms/帧。
 - **配置增量下发**：仅 V/div、offset、采样率、触发设置变化且通道模式/耦合不变时，只发送变更的 DSO 命令并重新 ARM，不重新执行 CTR0/COMB/sync/耦合整流程，AC 自动量程逐步调挡不再每步等待 150 ms；实机 DC/AC 稳态参数微调约 67–71 ms/帧。
-- **触发 holdoff 单位**：DSView 的硬件命令使用 10 ns tick；SmoothView 之前把 UI 的纳秒值直接下发，导致实际保持时间比界面显示大 10 倍，v0.7.12 已按 `round(holdoffNs/10)` 换算，并补了协议单元测试。
+- **触发 holdoff 单位**：DSView 的硬件命令使用 10 ns tick；SmoothView 之前把 UI 的纳秒值直接下发，导致实际保持时间比界面显示大 10 倍，v0.7.13 已按 `round(holdoffNs/10)` 换算，并补了协议单元测试。
 - **设备重开兼容**：打开设备先清 `CTR0` 再校验 HDL 版本，与 DSView `dsl_dev_open()` 一致，避免从 DSView 切回后读到错误 HDL 版本。
 
 经审查仍保留为后续工作/不同取舍的 DSView 细节：
