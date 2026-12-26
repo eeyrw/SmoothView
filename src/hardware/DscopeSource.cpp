@@ -35,7 +35,7 @@ constexpr uint16_t kZeroBigBase = static_cast<uint16_t>(kZeroBigAddr << 8);
 // which makes the waveform sit above its 0 V reference. The front-end switch
 // is reset by the DSO sync/arm path on every acquisition, so AC captures wait
 // for the coupling network to settle before arming.
-constexpr int kAcCouplingSettleMs = 180;
+constexpr int kAcCouplingSettleMs = 150;
 
 constexpr int kVdivCount = static_cast<int>(sizeof(kU2P20VgaTable) / sizeof(kU2P20VgaTable[0]));
 
@@ -716,7 +716,8 @@ struct DscopeSource::Impl {
                         std::to_string(metadata.sampleDivider) + ", expected " +
                         std::to_string(divider) + ")";
             } else if (metadata.packetId == kDsoPacketId && metadata.vlen == 0) {
-                error = "empty DSO capture packet (vlen=0)";
+                error = "empty DSO capture packet (vlen=0; record window may exceed "
+                        "single-capture limit)";
             } else {
                 error = "invalid DSO metadata packet";
             }
@@ -729,6 +730,12 @@ struct DscopeSource::Impl {
         }
         const uint64_t sampleCount =
             decodedSampleCount(metadata, limitSamples, enabledChannels);
+        if (metadata.streamMode && sampleCount < limitSamples) {
+            error = "record window too long for a complete DSO snapshot (" +
+                    std::to_string(sampleCount) + "/" + std::to_string(limitSamples) +
+                    " samples)";
+            return nullptr;
+        }
         const uint64_t payloadBytes = actualSamples * static_cast<uint64_t>(enabledChannels);
         const uint64_t byteOffset = 2ULL * metadata.triggerOffset;
         const uint64_t bytesNeeded =

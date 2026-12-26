@@ -24,7 +24,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.6.8";
+constexpr const char* kVersion = "0.7.0";
 
 struct CommandLine {
     int width = 1500;

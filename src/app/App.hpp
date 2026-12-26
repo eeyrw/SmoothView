@@ -122,6 +122,8 @@ private:
         SelectChannel,
         ToggleChannel,
         ToggleCoupling,
+        VdivDown,
+        VdivUp,
         SetCaptureMode,
         SetMathOp,
         SetTriggerSource,
@@ -254,6 +256,8 @@ private:
     int triggerChannelIndex() const;
     double triggerChannelOffset() const;
     bool triggerSourceUsable(TriggerSource source) const;
+    int selectedHardwareChannel() const;
+    void stepChannelVdiv(int channel, int direction);
 
     Viewport defaultView() const;
     void autoSet();

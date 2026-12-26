@@ -71,6 +71,11 @@ inline constexpr uint64_t kCaptureSampleRateChoicesHz[] = {
 inline constexpr uint64_t kCaptureMaxSamplesPerChannel = 1'000'000;
 /// Maximum record length in single-channel mode (full 2 Mpts memory).
 inline constexpr uint64_t kCaptureSingleMaxSamplesPerChannel = 2'000'000;
+/// The U2P20 single-buffer capture path returns a complete record only for
+/// windows up to roughly 130–140 ms; longer records switch to streaming
+/// snapshots (or an empty timeout packet). Keep smart-timebase windows within
+/// a safe single-capture limit.
+inline constexpr double kCaptureMaxSnapshotDurationSeconds = 0.12;
 
 /// Reason for the most recent failed acquire(). TriggerTimeout is a normal
 /// waiting state (no edge crossed the configured level yet) rather than a

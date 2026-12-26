@@ -269,6 +269,9 @@ void testDscopeProtocol() {
     CHECK(isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
     noTrigger.status = 1;
     CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
+    emptyMeta.triggerFlag = true;
+    CHECK(isDsoNoTriggerResponse(noTrigger, emptyMeta, 100u));
+    emptyMeta.triggerFlag = false;
     noTrigger.status = 0;
     CHECK(!isDsoNoTriggerResponse(noTrigger, emptyMeta, 99u));
     emptyMeta.packetId = 0x1234;

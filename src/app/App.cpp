@@ -35,7 +35,7 @@ float readableFontSize(float size) {
     return size;
 }
 
-constexpr uint64_t kAutoTimebaseDebounceNs = 250'000'000ULL;
+constexpr uint64_t kAutoTimebaseDebounceNs = 120'000'000ULL;
 // Keep surrounding context around the visible window so the overview minimap
 // still has a smaller, draggable viewport after a smart-timebase recapture.
 constexpr double kAutoTimebaseContextFactor = 2.0;
@@ -67,7 +67,8 @@ uint64_t autoTimebaseMaxRate(uint8_t channelMask) {
 
 AutoTimebasePlan planAutoTimebase(double durationSeconds, uint8_t channelMask) {
     AutoTimebasePlan plan;
-    const double duration = std::max(durationSeconds, 1e-9);
+    const double duration =
+        std::clamp(durationSeconds, 1e-9, kCaptureMaxSnapshotDurationSeconds);
     const uint64_t maxRate = autoTimebaseMaxRate(channelMask);
     const uint64_t sampleLimit = autoTimebaseMaxSamples(channelMask);
     // Highest supported sample rate whose record still fits in hardware memory.
@@ -310,6 +311,17 @@ std::string formatCount(size_t count) {
 }
 
 Color alpha(Color c, float a) { return c.withAlpha(a); }
+
+std::string formatHardwareVdiv(uint16_t vdivMv) {
+    char buffer[32];
+    if (vdivMv >= 1000) {
+        std::snprintf(buffer, sizeof(buffer), "%.3f V/div",
+                      static_cast<double>(vdivMv) / 1000.0);
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%u mV/div", static_cast<unsigned>(vdivMv));
+    }
+    return buffer;
+}
 
 } // namespace
 
@@ -917,6 +929,61 @@ void App::drawTopBar(const Layout& layout, uint64_t nowNs) {
 
     const Rect runRect{w - 20.0f - 88.0f, cy - 15.0f, 88.0f, 30.0f};
     const Rect singleRect{runRect.x - 8.0f - 82.0f, cy - 15.0f, 82.0f, 30.0f};
+
+    // Current hardware acquisition V/div for the selected channel, with manual
+    // stepping and an explicit AUTO range shortcut.
+    const int gearChannel = selectedHardwareChannel();
+    if (gearChannel >= 0) {
+        const float groupX = ch1Chip.right() + 20.0f;
+        const float rightLimit = singleRect.x - 12.0f;
+        const float available = rightLimit - groupX;
+        if (available >= 190.0f) {
+            Color channelColor = gearChannel == 0 ? Color::fromHex(0x4DD9FF)
+                                                  : Color::fromHex(0xFFB454);
+            const std::string channelName = gearChannel == 0 ? "CH0" : "CH1";
+            if (capture_) {
+                for (const Channel& channel : capture_->channels) {
+                    if (channel.name == channelName) {
+                        channelColor = channel.color;
+                        break;
+                    }
+                }
+            }
+            uint16_t vdivMv = request_.channels[gearChannel].vdivMv;
+            if (vdivMv == 0) {
+                vdivMv = request_.vdivMv ? request_.vdivMv : 1000;
+            }
+            bool canDown = false;
+            bool canUp = false;
+            for (uint16_t choice : kCaptureVdivChoicesMv) {
+                if (choice < vdivMv) {
+                    canDown = true;
+                } else if (choice > vdivMv) {
+                    canUp = true;
+                }
+            }
+
+            drawCaps("V/DIV", groupX, cy + 0.5f, 8.2f, theme::textMuted, FontWeight::SemiBold,
+                     HAlign::Left, VAlign::Middle, 1.0f);
+            drawCaps(channelName, groupX + 38.0f, cy + 0.5f, 8.6f, channelColor,
+                     FontWeight::Bold, HAlign::Left, VAlign::Middle, 0.9f);
+            const Rect minusRect{groupX + 66.0f, cy - 11.0f, 22.0f, 22.0f};
+            const Rect valueRect{groupX + 92.0f, cy - 11.0f, 74.0f, 22.0f};
+            const Rect plusRect{groupX + 170.0f, cy - 11.0f, 22.0f, 22.0f};
+            drawChoiceChip(minusRect, "-", false, Action::VdivDown, gearChannel, channelColor,
+                           canDown);
+            backend_.fillRoundedRect(valueRect, 3.0f, theme::button);
+            drawText(formatHardwareVdiv(vdivMv), valueRect.centerX(), cy + 0.5f,
+                     mono(9.0f, theme::text, FontWeight::SemiBold, HAlign::Center,
+                          VAlign::Middle));
+            drawChoiceChip(plusRect, "+", false, Action::VdivUp, gearChannel, channelColor,
+                           canUp);
+            if (available >= 238.0f) {
+                const Rect autoGearRect{groupX + 196.0f, cy - 11.0f, 44.0f, 22.0f};
+                drawChoiceChip(autoGearRect, "AUTO", false, Action::AutoSet, 0, theme::accent);
+            }
+        }
+    }
 
     {
         const ButtonVisual visual = buttonVisual(singleRect, Action::SingleShot);
@@ -2774,6 +2841,71 @@ bool App::triggerSourceUsable(TriggerSource source) const {
     return triggerSourceMatchesChannels(source, mask);
 }
 
+int App::selectedHardwareChannel() const {
+    if (capture_ && selected_ >= 0 &&
+        static_cast<size_t>(selected_) < capture_->channels.size()) {
+        const std::string& name = capture_->channels[static_cast<size_t>(selected_)].name;
+        if (name == "CH0") {
+            return 0;
+        }
+        if (name == "CH1") {
+            return 1;
+        }
+    }
+    if (capture_) {
+        for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
+            const Channel& channel = capture_->channels[static_cast<size_t>(i)];
+            if (!channel.enabled) {
+                continue;
+            }
+            if (channel.name == "CH0") {
+                return 0;
+            }
+            if (channel.name == "CH1") {
+                return 1;
+            }
+        }
+    }
+    const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
+    if ((mask & 0x01u) != 0) {
+        return 0;
+    }
+    return (mask & 0x02u) != 0 ? 1 : -1;
+}
+
+void App::stepChannelVdiv(int channel, int direction) {
+    if (channel < 0 || channel >= 2 || direction == 0) {
+        return;
+    }
+    constexpr size_t kChoiceCount =
+        sizeof(kCaptureVdivChoicesMv) / sizeof(kCaptureVdivChoicesMv[0]);
+    uint16_t current = request_.channels[channel].vdivMv;
+    if (current == 0) {
+        current = request_.vdivMv ? request_.vdivMv : 1000;
+    }
+    size_t index = kChoiceCount;
+    for (size_t i = 0; i < kChoiceCount; ++i) {
+        if (kCaptureVdivChoicesMv[i] == current) {
+            index = i;
+            break;
+        }
+    }
+    if (index == kChoiceCount) {
+        index = 6; // default 1 V/div
+    }
+    const int next = std::clamp(static_cast<int>(index) + (direction > 0 ? 1 : -1), 0,
+                                static_cast<int>(kChoiceCount) - 1);
+    if (next == static_cast<int>(index)) {
+        return;
+    }
+    const uint16_t value = kCaptureVdivChoicesMv[next];
+    request_.channels[channel].vdivMv = value;
+    if (channel == 0) {
+        request_.vdivMv = value;
+    }
+    markConfigChanged(true);
+}
+
 void App::recomputeSpectrum() {
     spectrumDirty_ = false;
     if (!capture_ || selected_ < 0 ||
@@ -3016,13 +3148,22 @@ void App::applyAutoTimebase() {
     }
 
     // Capture extra context around the visible window (bounded by hardware
-    // memory). The view after recapture keeps showing only `span`, leaving a
-    // smaller overview viewport that can be dragged to pan through the context.
-    const double captureSpan = span * kAutoTimebaseContextFactor;
+    // memory and the maximum complete single-capture duration). The view after
+    // recapture keeps showing only `span`, leaving a smaller overview viewport
+    // that can be dragged to pan through the context.
+    const double captureSpan =
+        std::min(span * kAutoTimebaseContextFactor, kCaptureMaxSnapshotDurationSeconds);
     const double rawSamples = static_cast<double>(desiredRate) * captureSpan;
     uint64_t targetSamples =
         static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
     targetSamples = std::clamp<uint64_t>(targetSamples, 1024ULL, sampleLimit);
+    const uint64_t snapshotSamples =
+        static_cast<uint64_t>(std::floor(
+            static_cast<double>(desiredRate) * kCaptureMaxSnapshotDurationSeconds)) &
+        ~1023ULL;
+    if (snapshotSamples >= 1024ULL) {
+        targetSamples = std::min(targetSamples, snapshotSamples);
+    }
 
     if (desiredRate == request_.sampleRateHz) {
         if (!needLongerRecord || targetSamples <= request_.samplesPerChannel) {
@@ -3081,8 +3222,9 @@ void App::autoSet() {
     // Horizontal auto range: show about eight periods, using the highest
     // sample rate that fits the visible window into hardware record memory.
     constexpr double kTargetCycles = 8.0;
-    double targetDuration = frequency > 0.0 ? kTargetCycles / frequency : oldDuration;
-    targetDuration = std::clamp(targetDuration, 10e-6, 2.0);
+    const double targetDuration =
+        std::clamp(kTargetCycles / std::max(frequency, 1e-9), 10e-6,
+                   kCaptureMaxSnapshotDurationSeconds);
     const uint8_t mask = request_.channelMask ? request_.channelMask : 0x03u;
     const AutoTimebasePlan plan = planAutoTimebase(targetDuration, mask);
 
@@ -3244,7 +3386,9 @@ void App::zoomX(double factor, float anchorX) {
     const double anchorTime = view_.timeAtX(ax, plot);
     const double oldSpan = view_.spanX();
     const double minSpan = std::max(duration / 250'000.0, 8.0 / std::max(capture_->sampleRate, 1.0));
-    const double maxSpan = duration * 3.0;
+    const double maxSpan =
+        std::min(duration * 3.0,
+                 std::max(duration, kCaptureMaxSnapshotDurationSeconds));
     const double newSpan = std::clamp(oldSpan * factor, minSpan, maxSpan);
     const double ratio = newSpan / oldSpan;
     view_.xMin = anchorTime - (anchorTime - view_.xMin) * ratio;
@@ -3313,7 +3457,9 @@ void App::clampView() {
     const double sampleRate = capture_ ? std::max(capture_->sampleRate, 1.0) : 1.0;
 
     const double minSpanX = std::max(duration / 250'000.0, 8.0 / sampleRate);
-    const double maxSpanX = duration * 3.0;
+    const double maxSpanX =
+        std::min(duration * 3.0,
+                 std::max(duration, kCaptureMaxSnapshotDurationSeconds));
     double spanX = view_.spanX();
     if (spanX < minSpanX) {
         const double center = (view_.xMin + view_.xMax) * 0.5;
@@ -3690,6 +3836,12 @@ void App::activateTarget(const HitTarget& target) {
             pendingVerticalFit_ = true;
             pendingVerticalFitVersion_ = configVersion_;
         }
+        break;
+    case Action::VdivDown:
+        stepChannelVdiv(target.channel, -1);
+        break;
+    case Action::VdivUp:
+        stepChannelVdiv(target.channel, 1);
         break;
     case Action::SetCaptureMode:
         if (target.channel == 0x01 || target.channel == 0x02 || target.channel == 0x03) {

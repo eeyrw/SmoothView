@@ -529,6 +529,88 @@ void testVoltageRulersAndAcCoupling() {
     }
 }
 
+void testVdivControlsAndTimebaseLimit() {
+    // Top-bar V/div control: CH0 default 1 V/div -> '+' selects 2 V/div.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 961.0f, 29.0f); // V/DIV +
+        const ScenarioResult r = runScenario("39_manual_vdiv", std::move(options));
+        CHECK(r.state.request.channels[0].vdivMv == 2000);
+        CHECK(r.state.request.vdivMv == 2000);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channels[0].vdivMv == 2000);
+        CHECK(fake->acquireCount.load() >= 1);
+    }
+
+    // Selecting CH1 makes the top-bar control operate on channel 1 only.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 150.0f, 223.0f); // select CH1 row
+        click(options.scheduledInputs, 2, 857.0f, 29.0f);  // V/DIV -
+        const ScenarioResult r = runScenario("40_ch1_manual_vdiv", std::move(options));
+        CHECK(r.state.selected == 1);
+        CHECK(r.state.request.channels[1].vdivMv == 500);
+        CHECK(r.state.request.channels[0].vdivMv != 500);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channels[1].vdivMv == 500);
+    }
+
+    // Top-bar AUTO shortcut updates both channel acquisition gears.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 4;
+        click(options.scheduledInputs, 1, 998.0f, 29.0f); // V/DIV AUTO
+        const ScenarioResult r = runScenario("41_vdiv_auto", std::move(options));
+        CHECK(r.state.request.channels[0].vdivMv == 500);
+        CHECK(r.state.request.channels[1].vdivMv == 50);
+        const sv::CaptureRequest applied = fake->lastRequestSnapshot();
+        CHECK(applied.channels[0].vdivMv == 500);
+        CHECK(applied.channels[1].vdivMv == 50);
+    }
+
+    // Repeated zoom-out must stay inside the hardware's complete-snapshot
+    // window (<=120 ms) instead of requesting slow, ultra-long records that
+    // return empty vlen=0 packets.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.captureRequest.sampleRateHz = 25'000'000ULL;
+        options.captureRequest.samplesPerChannel = 262'144ULL;
+        options.screenshotFrames = 60;
+        options.screenshotDelayMs = 950;
+        options.scheduledInputs.push_back({1, mouseMotion(843.0f, 385.0f)});
+        for (int i = 0; i < 8; ++i) {
+            options.scheduledInputs.push_back({1, mouseWheel(843.0f, 385.0f, -1.0f)});
+        }
+        options.scheduledInputs.push_back({25, mouseMotion(843.0f, 385.0f)});
+        for (int i = 0; i < 25; ++i) {
+            options.scheduledInputs.push_back({25, mouseWheel(843.0f, 385.0f, -1.0f)});
+        }
+        const ScenarioResult r =
+            runScenario("42_zoom_out_snapshot_limit", std::move(options));
+        CHECK(r.state.sourceError.empty());
+        CHECK(!r.state.triggerWaiting);
+        CHECK(r.state.captureDuration <= 0.1201);
+        CHECK(r.state.view.spanX() <= 0.1201);
+        CHECK(r.state.request.sampleRateHz == 5'000'000ULL);
+        CHECK(r.state.request.samplesPerChannel <= 600'000ULL);
+        CHECK(fake->lastRequestSnapshot().samplesPerChannel <= 600'000ULL);
+    }
+}
+
 void testOverviewDragAndResize() {
     const ScenarioResult baseline = runScenario("tmp_baseline", {});
     const sv::Rect plot = baseline.state.plot;
@@ -1167,6 +1249,7 @@ int main() {
     testWheelZoomBothWithCtrl();
     testPanAndReset();
     testVoltageRulersAndAcCoupling();
+    testVdivControlsAndTimebaseLimit();
     testOverviewDragAndResize();
     testTransportAndChannelButtons();
     testFitAndHover();

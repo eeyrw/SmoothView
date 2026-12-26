@@ -181,7 +181,11 @@ struct DsoMetadata {
 /// state, not a malformed packet or hardware fault.
 inline bool isDsoNoTriggerResponse(const TriggerPosition& trigger,
                                    const DsoMetadata& metadata, uint32_t expectedDivider) {
-    return trigger.checkId == kTriggerCheckId && (trigger.status & 0x01u) == 0 &&
+    // Slow/long-record no-trigger packets can set trigger status bit0 while
+    // still carrying triggerFlag in the status block, so accept either sign
+    // once the packet structure, divider and empty length match.
+    const bool noTriggerFlag = metadata.triggerFlag || (trigger.status & 0x01u) == 0;
+    return trigger.checkId == kTriggerCheckId && noTriggerFlag &&
            metadata.packetId == kDsoPacketId && metadata.vlen == 0 &&
            metadata.sampleDivider == expectedDivider;
 }
