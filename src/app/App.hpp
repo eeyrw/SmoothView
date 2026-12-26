@@ -52,6 +52,8 @@ struct AppDebugState {
     bool running = false;
     uint64_t captureId = 0;
     double sampleRate = 0.0;
+    double captureDuration = 0.0;
+    size_t captureSamples = 0;
     std::vector<double> channelOffsets;
     std::vector<bool> channelEnabled;
     std::vector<std::string> channelNames;
@@ -293,6 +295,8 @@ private:
     bool forceRecapture_ = false;
     uint64_t pendingAutoFitVersion_ = 0;
     bool pendingAutoFit_ = false;
+    double pendingViewSpanX_ = 0.0;
+    uint64_t pendingViewSpanVersion_ = 0;
     uint64_t pendingVerticalFitVersion_ = 0;
     bool pendingVerticalFit_ = false;
     bool autoTimebasePending_ = false;

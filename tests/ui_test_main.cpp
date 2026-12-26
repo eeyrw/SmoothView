@@ -871,7 +871,11 @@ void testFeatureControlsAndFft() {
         const ScenarioResult r = runScenario("25_smart_timebase_zoom", std::move(options));
         const double newSpan = 0.008192 * std::pow(0.86, 4.0);
         const uint64_t expectedSamples =
-            static_cast<uint64_t>(std::ceil(newSpan * 100'000'000.0 / 1024.0)) * 1024ULL;
+            static_cast<uint64_t>(
+                std::ceil(newSpan * 2.0 * 100'000'000.0 / 1024.0)) *
+            1024ULL;
+        const double captureDuration =
+            static_cast<double>(expectedSamples) / 100'000'000.0;
         CHECK(r.state.request.sampleRateHz == 100'000'000ULL);
         CHECK(r.state.request.samplesPerChannel == expectedSamples);
         const sv::CaptureRequest applied = fake->lastRequestSnapshot();
@@ -880,9 +884,52 @@ void testFeatureControlsAndFft() {
         CHECK(fake->acquireCount.load() >= 1);
         CHECK(r.state.captureId == 3001);
         CHECK_NEAR(r.state.sampleRate, 100'000'000.0, 1.0);
-        CHECK_NEAR(r.state.view.xMin, 0.0, 1e-12);
-        CHECK_NEAR(r.state.view.xMax,
-                   static_cast<double>(expectedSamples) / 100'000'000.0, 1e-9);
+        CHECK_NEAR(r.state.captureDuration, captureDuration, 1e-9);
+        CHECK(r.state.captureDuration > newSpan * 1.5);
+        CHECK_NEAR(r.state.view.spanX(), newSpan, 1e-9);
+        CHECK_NEAR(r.state.view.xMin, (captureDuration - newSpan) * 0.5, 1e-9);
+        CHECK_NEAR(r.state.view.xMax, (captureDuration + newSpan) * 0.5, 1e-9);
+    }
+
+    // After smart-timebase recapture the overview viewport is smaller than the
+    // full record, so dragging it pans through the retained surrounding data.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 10;
+        options.screenshotDelayMs = 1200;
+        const float ax = plot.x + plot.w * 0.55f;
+        const float ay = plot.y + plot.h * 0.40f;
+        const float overviewY = plot.bottom() + 44.0f + 25.0f;
+        const float dragX = plot.x + plot.w * 0.5f;
+        options.scheduledInputs = {
+            {1, mouseMotion(ax, ay)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {1, mouseWheel(ax, ay, 1.0f)},
+            {40, mouseMotion(dragX, overviewY)},
+            {40, mouseButton(true, dragX, overviewY)},
+            {40, mouseMotion(dragX + 60.0f, overviewY)},
+            {40, mouseMotion(dragX + 120.0f, overviewY)},
+            {41, mouseButton(false, dragX + 120.0f, overviewY)},
+        };
+        const ScenarioResult r = runScenario("38_overview_after_smart_timebase", std::move(options));
+        const double newSpan = 0.008192 * std::pow(0.86, 4.0);
+        const uint64_t expectedSamples =
+            static_cast<uint64_t>(
+                std::ceil(newSpan * 2.0 * 100'000'000.0 / 1024.0)) *
+            1024ULL;
+        const double captureDuration =
+            static_cast<double>(expectedSamples) / 100'000'000.0;
+        const double centeredMin = (captureDuration - newSpan) * 0.5;
+        const double expectedShift = 120.0 / plot.w * captureDuration;
+        CHECK(r.state.captureDuration > newSpan * 1.5);
+        CHECK_NEAR(r.state.view.spanX(), newSpan, 1e-9);
+        CHECK_NEAR(r.state.view.xMin, centeredMin - expectedShift, 1e-6);
+        CHECK_NEAR(r.state.view.xMax, r.state.view.xMin + newSpan, 1e-6);
     }
 
     // Single-channel 2 Mpts mode: clicking CH0 in the top bar switches the

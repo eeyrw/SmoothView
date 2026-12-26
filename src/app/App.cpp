@@ -36,6 +36,9 @@ float readableFontSize(float size) {
 }
 
 constexpr uint64_t kAutoTimebaseDebounceNs = 250'000'000ULL;
+// Keep surrounding context around the visible window so the overview minimap
+// still has a smaller, draggable viewport after a smart-timebase recapture.
+constexpr double kAutoTimebaseContextFactor = 2.0;
 
 struct AutoTimebasePlan {
     uint64_t sampleRateHz = 1'000'000;
@@ -371,6 +374,8 @@ AppDebugState App::debugState() const {
     state.running = running_;
     state.captureId = capture_ ? capture_->id : 0;
     state.sampleRate = capture_ ? capture_->sampleRate : 0.0;
+    state.captureDuration = capture_ ? capture_->duration() : 0.0;
+    state.captureSamples = capture_ ? capture_->sampleCount() : 0;
     if (capture_) {
         state.channelOffsets.reserve(capture_->channels.size());
         state.channelEnabled.reserve(capture_->channels.size());
@@ -2575,6 +2580,19 @@ bool App::pollCaptureResult(uint64_t nowNs) {
         }
         if (pendingAutoFit_ && readyVersion >= pendingAutoFitVersion_) {
             view_ = defaultView();
+            if (pendingViewSpanX_ > 0.0 &&
+                pendingViewSpanVersion_ <= readyVersion) {
+                const double duration = std::max(capture_->duration(), 1e-12);
+                const double span = std::min(pendingViewSpanX_, duration);
+                const double pct = static_cast<double>(
+                                       std::clamp(request_.trigger.positionPercent, 1, 99)) /
+                                   100.0;
+                const double triggerTime = duration * pct;
+                view_.xMin = triggerTime - pct * span;
+                view_.xMax = view_.xMin + span;
+                clampView();
+            }
+            pendingViewSpanX_ = 0.0;
             pendingAutoFit_ = false;
             fftAutoView_ = true;
         }
@@ -2931,6 +2949,7 @@ void App::setCaptureMode(uint8_t mask) {
     markConfigChanged(true);
     pendingAutoFitVersion_ = configVersion_;
     pendingAutoFit_ = true;
+    pendingViewSpanX_ = 0.0;
     fftAutoView_ = true;
     spectrumDirty_ = true;
 }
@@ -2967,7 +2986,11 @@ void App::applyAutoTimebase() {
         desiredRate = std::max(currentRate, feasible.sampleRateHz);
     }
 
-    const double rawSamples = static_cast<double>(desiredRate) * span;
+    // Capture extra context around the visible window (bounded by hardware
+    // memory). The view after recapture keeps showing only `span`, leaving a
+    // smaller overview viewport that can be dragged to pan through the context.
+    const double captureSpan = span * kAutoTimebaseContextFactor;
+    const double rawSamples = static_cast<double>(desiredRate) * captureSpan;
     uint64_t targetSamples =
         static_cast<uint64_t>(std::ceil(rawSamples / 1024.0)) * 1024ULL;
     targetSamples = std::clamp<uint64_t>(targetSamples, 1024ULL, sampleLimit);
@@ -2989,6 +3012,8 @@ void App::applyAutoTimebase() {
     markConfigChanged(true);
     pendingAutoFitVersion_ = configVersion_;
     pendingAutoFit_ = true;
+    pendingViewSpanX_ = span;
+    pendingViewSpanVersion_ = configVersion_;
     fftAutoView_ = true;
     spectrumDirty_ = true;
 }
@@ -3087,6 +3112,7 @@ void App::autoSet() {
     // in-flight frame cannot overwrite the new timebase.
     pendingAutoFitVersion_ = configVersion_;
     pendingAutoFit_ = true;
+    pendingViewSpanX_ = 0.0;
     fftAutoView_ = true;
     spectrumDirty_ = true;
 }
@@ -3856,6 +3882,10 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
                 statsDirty_ = true;
             }
             dragMode_ = DragMode::OverviewMove;
+            // A manual pan takes precedence over a not-yet-applied smart
+            // timebase recapture, which would otherwise recenter the view.
+            autoTimebasePending_ = false;
+            autoTimebaseDeadlineNs_ = 0;
         }
         dragStartView_ = view_;
         dragStartMouse_ = mouse_;
