@@ -87,16 +87,21 @@ void testTraceDecimation() {
     view.yMax = 1.2;
     const sv::Rect plot{0.0f, 0.0f, 500.0f, 300.0f};
 
-    const auto trace = sv::buildTrace(channel, view, plot, sampleRate, 50.0f);
-    CHECK(trace.size() >= 100);
-    CHECK(trace.size() <= 1010); // decimated to at most two points per pixel column
+    const sv::TraceGeometry dense =
+        sv::buildTraceGeometry(channel, view, plot, sampleRate, 50.0f);
+    CHECK(dense.polyline.empty());
+    CHECK(dense.envelopeSegments.size() >= 500); // ~2 endpoints per pixel column
     bool inside = true;
-    for (const auto& p : trace) {
+    for (const auto& p : dense.envelopeSegments) {
         if (p.x < -1.0f || p.x > 501.0f || p.y < -51.0f || p.y > 351.0f) {
             inside = false;
         }
     }
     CHECK(inside);
+    for (size_t i = 0; i + 1 < dense.envelopeSegments.size(); i += 2) {
+        CHECK(dense.envelopeSegments[i].x == dense.envelopeSegments[i + 1].x);
+        CHECK(dense.envelopeSegments[i].y <= dense.envelopeSegments[i + 1].y);
+    }
 
     // Zoomed in: one point per sample, connected in order.
     view.xMin = 0.00500;
@@ -355,28 +360,30 @@ void testRisingEdgeTraceOrdering() {
     const sv::Rect plot{0.0f, 0.0f, 10.0f, 100.0f};
     const sv::TraceGeometry geometry =
         sv::buildTraceGeometry(channel, view, plot, 1'000'000.0, 96.0f);
-    CHECK(geometry.polyline.size() == 10);
+    CHECK(geometry.polyline.empty());
+    CHECK(geometry.envelopeSegments.size() == 20); // one independent bar per column
     bool foundEdgeColumn = false;
-    for (size_t i = 0; i + 1 < geometry.polyline.size(); ++i) {
-        CHECK(geometry.polyline[i + 1].x > geometry.polyline[i].x);
-        CHECK(geometry.polyline[i + 1].x - geometry.polyline[i].x < 1.5f);
-    }
     for (size_t i = 0; i + 1 < geometry.envelopeSegments.size(); i += 2) {
-        const sv::Vec2 a = geometry.envelopeSegments[i];
-        const sv::Vec2 b = geometry.envelopeSegments[i + 1];
-        CHECK_NEAR(a.x, b.x, 1e-6);
-        if (a.x > 4.2f && a.x < 4.8f) {
+        const sv::Vec2 top = geometry.envelopeSegments[i];
+        const sv::Vec2 bottom = geometry.envelopeSegments[i + 1];
+        CHECK_NEAR(top.x, bottom.x, 1e-6);
+        CHECK(top.y <= bottom.y);
+        if (i >= 2) {
+            const sv::Vec2 previous = geometry.envelopeSegments[i - 2];
+            CHECK(top.x - previous.x < 1.5f);
+        }
+        if (top.x > 4.2f && top.x < 4.8f) {
             foundEdgeColumn = true;
-            // Screen Y grows downwards: bottom (low voltage) comes before top.
-            CHECK(a.y > b.y);
+            CHECK(bottom.y - top.y > 50.0f);
         }
     }
     CHECK(foundEdgeColumn);
 }
 
 void testDenseEnvelopeNoMissingColumns() {
-    // Full-swing high-frequency alternation: every column has a min/max bar
-    // and every column also has a mean point, so no horizontal gaps exist.
+    // Full-swing high-frequency alternation: every physical pixel column gets
+    // one min/max bar; constant columns keep a minimum 1-pixel height so the
+    // trace never disappears or breaks horizontally.
     sv::Channel channel;
     channel.samples.resize(40000);
     for (size_t i = 0; i < channel.samples.size(); ++i) {
@@ -390,10 +397,50 @@ void testDenseEnvelopeNoMissingColumns() {
     const sv::Rect plot{0.0f, 0.0f, 40.0f, 100.0f};
     const sv::TraceGeometry geometry =
         sv::buildTraceGeometry(channel, view, plot, 1'000'000.0, 96.0f);
-    CHECK(geometry.polyline.size() == 40);
+    CHECK(geometry.polyline.empty());
     CHECK(geometry.envelopeSegments.size() == 80);
     for (size_t i = 0; i + 1 < geometry.envelopeSegments.size(); i += 2) {
-        CHECK(geometry.envelopeSegments[i].y > geometry.envelopeSegments[i + 1].y);
+        CHECK(geometry.envelopeSegments[i].y < geometry.envelopeSegments[i + 1].y);
+        CHECK(geometry.envelopeSegments[i + 1].y - geometry.envelopeSegments[i].y > 50.0f);
+    }
+
+    sv::Channel flat;
+    flat.samples.assign(40000, 0.25f);
+    const sv::TraceGeometry flatGeometry =
+        sv::buildTraceGeometry(flat, view, plot, 1'000'000.0, 96.0f, 2.0f);
+    CHECK(flatGeometry.polyline.empty());
+    CHECK(flatGeometry.envelopeSegments.size() == 160); // 80 physical columns at DPR2
+    for (size_t i = 0; i + 1 < flatGeometry.envelopeSegments.size(); i += 2) {
+        const float height =
+            flatGeometry.envelopeSegments[i + 1].y - flatGeometry.envelopeSegments[i].y;
+        CHECK(height >= 0.5f - 1e-4f); // one physical pixel in logical units
+    }
+}
+
+void testMinMaxTreeQueries() {
+    std::vector<float> samples(10000);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = static_cast<float>((static_cast<int64_t>(i * 7919) % 2003) - 1000);
+    }
+    sv::MinMaxTree tree;
+    tree.build(samples);
+    CHECK(tree.validFor(samples));
+    const std::pair<size_t, size_t> ranges[] = {
+        {0, 0}, {0, 15}, {0, 16}, {0, 9999}, {5, 15}, {5, 16},
+        {5, 20}, {16, 31}, {17, 9998}, {9990, 9999}, {123, 4567},
+    };
+    for (const auto& [begin, end] : ranges) {
+        float expectedMin = std::numeric_limits<float>::infinity();
+        float expectedMax = -std::numeric_limits<float>::infinity();
+        for (size_t i = begin; i <= end; ++i) {
+            expectedMin = std::min(expectedMin, samples[i]);
+            expectedMax = std::max(expectedMax, samples[i]);
+        }
+        float actualMin = 0.0f;
+        float actualMax = 0.0f;
+        tree.query(samples, begin, end, actualMin, actualMax);
+        CHECK_NEAR(actualMin, expectedMin, 1e-6);
+        CHECK_NEAR(actualMax, expectedMax, 1e-6);
     }
 }
 
@@ -566,6 +613,7 @@ int main() {
     testTraceDecimation();
     testRisingEdgeTraceOrdering();
     testDenseEnvelopeNoMissingColumns();
+    testMinMaxTreeQueries();
     testMathAndSpectrum();
     testTriggerAndCouplingCommands();
     testDscopeProtocol();

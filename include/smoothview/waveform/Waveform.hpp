@@ -116,24 +116,52 @@ struct Viewport {
 
 using TracePoint = Vec2;
 
+/// Segment-tree cache of per-block min/max values used by dense waveform
+/// rendering. Building is O(N) once per capture/channel; each pixel-column
+/// query is O(log N) and touches only two short raw-sample edges.
+class MinMaxTree {
+public:
+    static constexpr size_t kBlockSize = 16;
+
+    void build(const std::vector<float>& samples);
+    void clear();
+    bool validFor(const std::vector<float>& samples) const;
+    void query(const std::vector<float>& samples, size_t begin, size_t endInclusive,
+               float& minimum, float& maximum) const;
+
+private:
+    const float* data_ = nullptr;
+    size_t sampleCount_ = 0;
+    size_t blockCount_ = 0;
+    size_t leafBase_ = 1;
+    std::vector<float> treeMin_;
+    std::vector<float> treeMax_;
+};
+
 struct TraceGeometry {
-    /// Continuous mean / raw-sample polyline for smooth waveform trends.
+    /// Sparse mode only: individual samples connected in time order.
     std::vector<Vec2> polyline;
-    /// Independent vertical min→max segments, stored as consecutive endpoint
-    /// pairs (x,minY, x,maxY). Dense columns are never connected into one
-    /// polyline, avoiding diagonals, folds and apparent gaps between columns.
+    /// Dense mode only: independent vertical min→max segments, stored as
+    /// consecutive endpoint pairs (x,minY, x,maxY). Never connected across
+    /// columns, so there are no cross-column diagonals/folds/gaps.
     std::vector<Vec2> envelopeSegments;
+    /// Logical-pixel spacing of one physical pixel column in dense mode.
+    float envelopeColumnWidth = 0.0f;
 };
 
 /// Builds a display geometry for one channel.
-/// - Sparse data: individual samples as a continuous polyline.
-/// - Dense data: a per-column mean polyline plus independent vertical min/max
-///   envelope segments for columns with significant vertical excursion.
+/// - Sparse data (<= 8 samples per physical pixel): connected raw-sample
+///   polyline with anti-aliased strokes.
+/// - Dense data: one independent solid min/max vertical bar per physical pixel
+///   column, with a 1-sample overlap at column boundaries and a minimum height
+///   of one physical pixel so constant signals remain continuous.
 TraceGeometry buildTraceGeometry(const Channel& channel,
                                  const Viewport& viewport,
                                  const Rect& plot,
                                  double sampleRate,
-                                 float clampMargin = 96.0f);
+                                 float clampMargin = 96.0f,
+                                 float pixelScale = 1.0f,
+                                 const MinMaxTree* minMaxCache = nullptr);
 
 /// Converts a channel into a screen-space polyline (mean/raw trace only).
 std::vector<TracePoint> buildTrace(const Channel& channel,

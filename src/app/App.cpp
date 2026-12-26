@@ -718,6 +718,7 @@ void App::drawFrame(uint64_t nowNs) {
                             : 1.0f;
 
     backend_.beginFrame(layout.windowW, layout.windowH, std::max(0.25f, scale));
+    pixelScale_ = std::max(0.25f, scale);
     hitTargets_.clear();
     triggerLevelHit_ = Rect{};
     triggerPositionHit_ = Rect{};
@@ -1629,6 +1630,7 @@ void App::drawQuickControls(const Layout& layout) {
 // ---------------------------------------------------------------------------
 
 void App::drawCanvas(const Layout& layout, uint64_t /*nowNs*/) {
+    ensureMinMaxCache();
     const Rect area = layout.canvasCard;
     const float cy = area.y + 20.0f;
     const float titleX = area.x;
@@ -1889,31 +1891,42 @@ void App::drawWaveforms(const Layout& layout) {
         if (!channel.enabled) {
             return;
         }
-        const TraceGeometry trace = buildTraceGeometry(channel, view_, plot, sampleRate);
+        const MinMaxTree* tree =
+            index >= 0 && static_cast<size_t>(index) < minMaxCache_.size()
+                ? &minMaxCache_[static_cast<size_t>(index)]
+                : nullptr;
+        const TraceGeometry trace = buildTraceGeometry(
+            channel, view_, plot, sampleRate, 96.0f, pixelScale_, tree);
         if (trace.polyline.size() < 2 && trace.envelopeSegments.empty()) {
             return;
         }
-        const float columnSpacing = plot.w / std::max(1.0f, std::ceil(plot.w));
         const Color color = channel.color;
-        auto drawGeometry = [&](Color c, float thickness) {
-            const float envelopeThickness = std::max(thickness, columnSpacing + 0.25f);
-            if (trace.polyline.size() >= 2) {
-                backend_.drawPolyline(trace.polyline, c, thickness);
-            }
-            if (!trace.envelopeSegments.empty()) {
-                backend_.drawLineSegments(trace.envelopeSegments, c, envelopeThickness);
-            }
-        };
+        if (!trace.envelopeSegments.empty()) {
+            // Standard oscilloscope peak-detect mode: independent solid
+            // vertical min/max bars per physical pixel column, no feathering
+            // and no cross-column connections.
+            const float barThickness =
+                std::max(trace.envelopeColumnWidth * 1.05f + 0.02f, 1.0f / pixelScale_);
+            const float alpha = selected ? 1.0f
+                                         : (hovered ? 1.0f : (hasSelection ? 0.86f : 0.96f));
+            backend_.drawLineSegments(trace.envelopeSegments, color.withAlpha(alpha),
+                                      barThickness);
+            return;
+        }
+        if (trace.polyline.size() < 2) {
+            return;
+        }
         if (selected) {
-            drawGeometry(color.withAlpha(0.09f), 8.0f);
-            drawGeometry(color.withAlpha(0.19f), 4.2f);
-            drawGeometry(color, 2.2f);
+            backend_.drawPolyline(trace.polyline, color.withAlpha(0.09f), 8.0f);
+            backend_.drawPolyline(trace.polyline, color.withAlpha(0.19f), 4.2f);
+            backend_.drawPolyline(trace.polyline, color, 2.2f);
         } else {
             const float coreAlpha = hovered ? 1.0f : (hasSelection ? 0.84f : 0.96f);
             if (hovered) {
-                drawGeometry(color.withAlpha(0.11f), 6.2f);
+                backend_.drawPolyline(trace.polyline, color.withAlpha(0.11f), 6.2f);
             }
-            drawGeometry(color.withAlpha(coreAlpha), hovered ? 2.0f : 1.65f);
+            backend_.drawPolyline(trace.polyline, color.withAlpha(coreAlpha),
+                                  hovered ? 2.0f : 1.65f);
         }
     };
 
@@ -2623,20 +2636,22 @@ void App::drawOverview(const Layout& layout) {
         if (!channel.enabled) {
             return;
         }
-        const TraceGeometry trace = buildTraceGeometry(channel, overviewView, inner,
-                                                       capture_->sampleRate, 20.0f);
+        const MinMaxTree* tree =
+            index >= 0 && static_cast<size_t>(index) < minMaxCache_.size()
+                ? &minMaxCache_[static_cast<size_t>(index)]
+                : nullptr;
+        const TraceGeometry trace = buildTraceGeometry(
+            channel, overviewView, inner, capture_->sampleRate, 20.0f, pixelScale_, tree);
         if (trace.polyline.size() < 2 && trace.envelopeSegments.empty()) {
             return;
         }
-        const float thickness = selected ? 1.35f : 1.05f;
         const Color color = channel.color.withAlpha(selected ? 0.86f : 0.54f);
-        if (trace.polyline.size() >= 2) {
-            backend_.drawPolyline(trace.polyline, color, thickness);
-        }
         if (!trace.envelopeSegments.empty()) {
-            const float columnSpacing = inner.w / std::max(1.0f, std::ceil(inner.w));
-            backend_.drawLineSegments(trace.envelopeSegments, color,
-                                      std::max(thickness, columnSpacing + 0.25f));
+            const float barThickness = std::max(
+                trace.envelopeColumnWidth * 1.05f + 0.02f, 1.0f / pixelScale_);
+            backend_.drawLineSegments(trace.envelopeSegments, color, barThickness);
+        } else if (trace.polyline.size() >= 2) {
+            backend_.drawPolyline(trace.polyline, color, selected ? 1.35f : 1.05f);
         }
     };
     for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
@@ -2893,6 +2908,32 @@ void App::drawChip(const Rect& rect, std::string_view label, Color dotColor, Col
 // ---------------------------------------------------------------------------
 // View and data operations
 // ---------------------------------------------------------------------------
+
+void App::ensureMinMaxCache() {
+    if (!capture_) {
+        minMaxCache_.clear();
+        minMaxCacheCaptureId_ = 0;
+        return;
+    }
+    bool valid = minMaxCacheCaptureId_ == capture_->id &&
+                 minMaxCache_.size() == capture_->channels.size();
+    if (valid) {
+        for (size_t i = 0; i < capture_->channels.size(); ++i) {
+            if (!minMaxCache_[i].validFor(capture_->channels[i].samples)) {
+                valid = false;
+                break;
+            }
+        }
+    }
+    if (valid) {
+        return;
+    }
+    minMaxCache_.resize(capture_->channels.size());
+    for (size_t i = 0; i < capture_->channels.size(); ++i) {
+        minMaxCache_[i].build(capture_->channels[i].samples);
+    }
+    minMaxCacheCaptureId_ = capture_->id;
+}
 
 void App::copyDisplayState(const Capture& from, Capture& to) const {
     for (Channel& target : to.channels) {

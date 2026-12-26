@@ -7,7 +7,9 @@
 namespace sv {
 namespace {
 
-constexpr double kEnvelopeThreshold = 1.5;
+// Dense mode switches from connected samples to peak-detect columns once a
+// physical pixel spans more than this many samples.
+constexpr double kPolylineSamplesPerPixel = 8.0;
 
 inline float mapScreenY(double value, double offset, const Viewport& viewport,
                         const Rect& plot, float clampMargin) {
@@ -19,8 +21,101 @@ inline float mapScreenY(double value, double offset, const Viewport& viewport,
 
 } // namespace
 
+void MinMaxTree::build(const std::vector<float>& samples) {
+    data_ = samples.data();
+    sampleCount_ = samples.size();
+    blockCount_ = (sampleCount_ + kBlockSize - 1) / kBlockSize;
+    leafBase_ = 1;
+    while (leafBase_ < blockCount_) {
+        leafBase_ <<= 1;
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    treeMin_.assign(leafBase_ * 2, inf);
+    treeMax_.assign(leafBase_ * 2, -inf);
+    for (size_t block = 0; block < blockCount_; ++block) {
+        const size_t begin = block * kBlockSize;
+        const size_t end = std::min(sampleCount_, begin + kBlockSize);
+        float minimum = inf;
+        float maximum = -inf;
+        for (size_t i = begin; i < end; ++i) {
+            const float value = samples[i];
+            minimum = std::min(minimum, value);
+            maximum = std::max(maximum, value);
+        }
+        treeMin_[leafBase_ + block] = minimum;
+        treeMax_[leafBase_ + block] = maximum;
+    }
+    for (size_t node = leafBase_ - 1; node > 0; --node) {
+        treeMin_[node] = std::min(treeMin_[node * 2], treeMin_[node * 2 + 1]);
+        treeMax_[node] = std::max(treeMax_[node * 2], treeMax_[node * 2 + 1]);
+    }
+}
+
+void MinMaxTree::clear() {
+    data_ = nullptr;
+    sampleCount_ = 0;
+    blockCount_ = 0;
+    leafBase_ = 1;
+    treeMin_.clear();
+    treeMax_.clear();
+}
+
+bool MinMaxTree::validFor(const std::vector<float>& samples) const {
+    return data_ == samples.data() && sampleCount_ == samples.size() && leafBase_ > 0;
+}
+
+void MinMaxTree::query(const std::vector<float>& samples, size_t begin, size_t endInclusive,
+                       float& minimum, float& maximum) const {
+    minimum = std::numeric_limits<float>::infinity();
+    maximum = -std::numeric_limits<float>::infinity();
+    if (samples.empty() || begin > endInclusive) {
+        return;
+    }
+    endInclusive = std::min(endInclusive, samples.size() - 1);
+    auto update = [&](float value) {
+        minimum = std::min(minimum, value);
+        maximum = std::max(maximum, value);
+    };
+    if (!validFor(samples)) {
+        for (size_t i = begin; i <= endInclusive; ++i) {
+            update(samples[i]);
+        }
+        return;
+    }
+    const size_t firstFullBlock = (begin + kBlockSize - 1) / kBlockSize;
+    const size_t lastFullBlockExclusive = (endInclusive + 1) / kBlockSize;
+    const size_t prefixEnd = std::min(endInclusive + 1, firstFullBlock * kBlockSize);
+    for (size_t i = begin; i < prefixEnd; ++i) {
+        update(samples[i]);
+    }
+    if (firstFullBlock < lastFullBlockExclusive) {
+        size_t left = leafBase_ + firstFullBlock;
+        size_t right = leafBase_ + lastFullBlockExclusive;
+        while (left < right) {
+            if (left & 1u) {
+                minimum = std::min(minimum, treeMin_[left]);
+                maximum = std::max(maximum, treeMax_[left]);
+                ++left;
+            }
+            if (right & 1u) {
+                --right;
+                minimum = std::min(minimum, treeMin_[right]);
+                maximum = std::max(maximum, treeMax_[right]);
+            }
+            left >>= 1;
+            right >>= 1;
+        }
+    }
+    const size_t suffixStart =
+        std::max(prefixEnd, lastFullBlockExclusive * kBlockSize);
+    for (size_t i = suffixStart; i <= endInclusive; ++i) {
+        update(samples[i]);
+    }
+}
+
 TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewport,
-                                 const Rect& plot, double sampleRate, float clampMargin) {
+                                 const Rect& plot, double sampleRate, float clampMargin,
+                                 float pixelScale, const MinMaxTree* minMaxCache) {
     TraceGeometry geometry;
     const auto& samples = channel.samples;
     const size_t n = samples.size();
@@ -28,6 +123,7 @@ TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewpor
         viewport.spanX() <= 0.0 || viewport.spanY() <= 0.0) {
         return geometry;
     }
+    pixelScale = std::max(0.25f, pixelScale);
 
     const double dataEnd = static_cast<double>(n - 1) / sampleRate;
     const double visibleT0 = std::max(0.0, viewport.xMin);
@@ -46,15 +142,19 @@ TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewpor
         return geometry;
     }
 
+    const int columns = std::max(1, static_cast<int>(std::ceil(
+                                       static_cast<double>(plot.w) * pixelScale)));
     const double samplesPerPixel =
-        static_cast<double>(lastSample - firstSample + 1) / static_cast<double>(plot.w);
+        static_cast<double>(lastSample - firstSample + 1) / static_cast<double>(columns);
 
     auto mapX = [&](double time) {
         return static_cast<float>(viewport.xForTime(time, plot));
     };
-    auto mapY = [&](double value) { return mapScreenY(value, channel.offset, viewport, plot, clampMargin); };
+    auto mapY = [&](double value) {
+        return mapScreenY(value, channel.offset, viewport, plot, clampMargin);
+    };
 
-    if (samplesPerPixel <= kEnvelopeThreshold) {
+    if (samplesPerPixel <= kPolylineSamplesPerPixel) {
         geometry.polyline.reserve(static_cast<size_t>(lastSample - firstSample + 1));
         for (long long i = firstSample; i <= lastSample; ++i) {
             geometry.polyline.push_back(
@@ -64,7 +164,6 @@ TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewpor
         return geometry;
     }
 
-    const int columns = std::max(1, static_cast<int>(std::ceil(plot.w)));
     const double span = viewport.spanX();
     int firstColumn = static_cast<int>(
         std::floor((visibleT0 - viewport.xMin) / span * static_cast<double>(columns)));
@@ -72,12 +171,10 @@ TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewpor
         std::ceil((visibleT1 - viewport.xMin) / span * static_cast<double>(columns))) - 1;
     firstColumn = std::clamp(firstColumn, 0, columns - 1);
     lastColumn = std::clamp(lastColumn, firstColumn, columns - 1);
-    geometry.polyline.reserve(static_cast<size_t>(lastColumn - firstColumn + 1));
+    geometry.envelopeColumnWidth = plot.w / static_cast<float>(columns);
     geometry.envelopeSegments.reserve(
         static_cast<size_t>(lastColumn - firstColumn + 1) * 2);
-    // Columns whose vertical excursion is below this threshold are part of the
-    // smooth mean curve; larger jumps also emit an independent min/max bar.
-    const float envelopeThresholdPx = std::max(6.0f, plot.h * 0.075f);
+    const float minBarHeight = 1.0f / pixelScale;
 
     for (int column = firstColumn; column <= lastColumn; ++column) {
         const double time0 =
@@ -91,39 +188,47 @@ TraceGeometry buildTraceGeometry(const Channel& channel, const Viewport& viewpor
             static_cast<long long>(std::floor(time1 * sampleRate)), 0LL,
             static_cast<long long>(n - 1));
         if (end < start) {
-            continue;
+            // Adjacent column boundary rounding can only produce an empty
+            // column outside the data region; keep the sample overlap at least.
+            end = start;
         }
-        // Make sure the very last sample is never skipped because of rounding.
+        // Adjacent columns both include floor(timeBoundary*rate), matching the
+        // 1-sample overlap used by oscilloscope peak-detect implementations so
+        // single-sample edges never fall between columns.
         if (column == columns - 1) {
             end = std::min(static_cast<long long>(n - 1), end + 1);
         }
 
         float minimum = std::numeric_limits<float>::infinity();
         float maximum = -std::numeric_limits<float>::infinity();
-        double sum = 0.0;
-        long long count = 0;
-        for (long long i = start; i <= end; ++i) {
-            const float value = samples[static_cast<size_t>(i)];
-            minimum = std::min(minimum, value);
-            maximum = std::max(maximum, value);
-            sum += static_cast<double>(value);
-            ++count;
+        if (minMaxCache) {
+            minMaxCache->query(samples, static_cast<size_t>(start),
+                               static_cast<size_t>(end), minimum, maximum);
+        } else {
+            for (long long i = start; i <= end; ++i) {
+                const float value = samples[static_cast<size_t>(i)];
+                minimum = std::min(minimum, value);
+                maximum = std::max(maximum, value);
+            }
         }
-        if (!std::isfinite(minimum) || !std::isfinite(maximum) || count == 0) {
+        if (!std::isfinite(minimum) || !std::isfinite(maximum)) {
             continue;
         }
 
         const float x = static_cast<float>(
             plot.x + (static_cast<double>(column) + 0.5) / columns * plot.w);
-        const double mean = sum / static_cast<double>(count);
-        geometry.polyline.push_back({x, mapY(mean)});
-
-        const float rangePx =
-            (maximum - minimum) / static_cast<float>(viewport.spanY()) * plot.h;
-        if (rangePx > envelopeThresholdPx) {
-            geometry.envelopeSegments.push_back({x, mapY(minimum)});
-            geometry.envelopeSegments.push_back({x, mapY(maximum)});
+        float highY = mapY(maximum);
+        float lowY = mapY(minimum);
+        if (highY > lowY) {
+            std::swap(highY, lowY);
         }
+        if (lowY - highY < minBarHeight) {
+            const float center = (lowY + highY) * 0.5f;
+            highY = center - minBarHeight * 0.5f;
+            lowY = center + minBarHeight * 0.5f;
+        }
+        geometry.envelopeSegments.push_back({x, highY});
+        geometry.envelopeSegments.push_back({x, lowY});
     }
 
     return geometry;

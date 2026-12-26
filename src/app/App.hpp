@@ -257,6 +257,7 @@ private:
     bool pollCaptureResult(uint64_t nowNs);
     bool isCaptureBusy() const;
     void copyDisplayState(const Capture& from, Capture& to) const;
+    void ensureMinMaxCache();
     void markConfigChanged(bool recapture);
     void applyMathChannel();
     void toggleFftMode();
@@ -307,6 +308,9 @@ private:
     std::shared_ptr<CaptureSource> captureSource_;
     std::string sourceError_;
     bool triggerWaiting_ = false;
+    float pixelScale_ = 1.0f;
+    std::vector<MinMaxTree> minMaxCache_;
+    uint64_t minMaxCacheCaptureId_ = 0;
 
     // Request / configuration state. Every setting change bumps configVersion_;
     // worker results carry the version they were captured with so stale results

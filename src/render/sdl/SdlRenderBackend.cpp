@@ -483,16 +483,15 @@ void SdlRenderBackend::drawLineSegments(const std::vector<Vec2>& endpoints, Colo
     if (endpoints.size() < 2 || thickness <= 0.0f || color.a == 0) {
         return;
     }
+    // Min/max envelope bars are opaque vertical spans. A translucent feather
+    // halo would overlap neighbouring columns unevenly and create brightness
+    // seams, so submit crisp solid quads in one batch.
     const float coreHalf = thickness * 0.5f;
-    const float outerOffset = coreHalf + kFeather;
-    Color transparent = color;
-    transparent.a = 0;
-
     const size_t segmentCount = endpoints.size() / 2;
     std::vector<SDL_Vertex> vertices;
     std::vector<int> indices;
     vertices.reserve(segmentCount * 4);
-    indices.reserve(segmentCount * 18);
+    indices.reserve(segmentCount * 6);
     for (size_t s = 0; s < segmentCount; ++s) {
         const Vec2 a = endpoints[s * 2];
         const Vec2 b = endpoints[s * 2 + 1];
@@ -502,22 +501,15 @@ void SdlRenderBackend::drawLineSegments(const std::vector<Vec2>& endpoints, Colo
         if (length <= 1e-5f) {
             continue;
         }
-        const float nx = -dy / length;
-        const float ny = dx / length;
+        const float nx = -dy / length * coreHalf;
+        const float ny = dx / length * coreHalf;
         const int base = static_cast<int>(vertices.size());
-        vertices.push_back(makeVertex(a.x - nx * outerOffset, a.y - ny * outerOffset, transparent));
-        vertices.push_back(makeVertex(a.x - nx * coreHalf, a.y - ny * coreHalf, color));
-        vertices.push_back(makeVertex(a.x + nx * coreHalf, a.y + ny * coreHalf, color));
-        vertices.push_back(makeVertex(a.x + nx * outerOffset, a.y + ny * outerOffset, transparent));
-        vertices.push_back(makeVertex(b.x - nx * outerOffset, b.y - ny * outerOffset, transparent));
-        vertices.push_back(makeVertex(b.x - nx * coreHalf, b.y - ny * coreHalf, color));
-        vertices.push_back(makeVertex(b.x + nx * coreHalf, b.y + ny * coreHalf, color));
-        vertices.push_back(makeVertex(b.x + nx * outerOffset, b.y + ny * outerOffset, transparent));
-        for (int k = 0; k < 3; ++k) {
-            indices.insert(indices.end(),
-                           {base + k, base + k + 1, base + 4 + k + 1,
-                            base + k, base + 4 + k + 1, base + 4 + k});
-        }
+        vertices.push_back(makeVertex(a.x - nx, a.y - ny, color));
+        vertices.push_back(makeVertex(a.x + nx, a.y + ny, color));
+        vertices.push_back(makeVertex(b.x - nx, b.y - ny, color));
+        vertices.push_back(makeVertex(b.x + nx, b.y + ny, color));
+        indices.insert(indices.end(),
+                       {base, base + 1, base + 3, base, base + 3, base + 2});
     }
     submitGeometry(vertices, indices);
 }
