@@ -56,6 +56,11 @@ struct AppDebugState {
     std::vector<bool> channelEnabled;
     std::vector<std::string> channelNames;
     Rect plot;
+    /// Screen-space columns of the per-channel voltage rulers (time view).
+    std::vector<Rect> rulerRects;
+    /// Channel-referenced voltage at plot center for each visible ruler. Tests
+    /// use this to verify ruler/offset/pan synchronisation.
+    std::vector<double> rulerCenterVoltages;
     bool shiftDown = false;
     bool ctrlDown = false;
 
@@ -227,6 +232,9 @@ private:
     const HitTarget* targetAt(Vec2 point) const;
     void activateTarget(const HitTarget& target);
     int hitTestChannel(Vec2 point) const;
+    std::vector<int> rulerChannelIndices() const;
+    Rect rulerColumnRect(const Layout& layout, size_t rulerIndex, size_t rulerCount) const;
+    int rulerChannelAt(const Layout& layout, Vec2 point) const;
     void startCaptureWorker();
     void stopCaptureWorker();
     void captureWorkerLoop();
@@ -285,6 +293,8 @@ private:
     bool forceRecapture_ = false;
     uint64_t pendingAutoFitVersion_ = 0;
     bool pendingAutoFit_ = false;
+    uint64_t pendingVerticalFitVersion_ = 0;
+    bool pendingVerticalFit_ = false;
     bool autoTimebasePending_ = false;
     uint64_t autoTimebaseDeadlineNs_ = 0;
 

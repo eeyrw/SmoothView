@@ -137,6 +137,26 @@ public:
         return capture;
     }
 
+    std::shared_ptr<sv::Capture> makeCaptureForRequest(const sv::CaptureRequest& request) {
+        auto capture = makeCaptureWith(
+            request.sampleRateHz ? request.sampleRateHz : 1'000'000ULL,
+            request.samplesPerChannel ? request.samplesPerChannel : 8192ULL,
+            request.channelMask ? request.channelMask : 0x03);
+        // Simulate the DC removal of hardware AC coupling so the UI's vertical
+        // refit/zero-line behaviour can be tested deterministically.
+        for (sv::Channel& channel : capture->channels) {
+            const int hw = channel.name == "CH0" ? 0 : (channel.name == "CH1" ? 1 : -1);
+            if (hw < 0 || !request.channels[hw].acCoupling) {
+                continue;
+            }
+            const float dc = hw == 0 ? 1.0f : 0.1f;
+            for (float& sample : channel.samples) {
+                sample -= dc;
+            }
+        }
+        return capture;
+    }
+
     std::shared_ptr<sv::Capture> acquire(const sv::CaptureRequest& request,
                                          std::string* error) override {
         (void)error;
@@ -161,10 +181,7 @@ public:
             return nullptr;
         }
         lastFailureValue = sv::CaptureFailure::None;
-        return makeCaptureWith(
-            request.sampleRateHz ? request.sampleRateHz : 1'000'000ULL,
-            request.samplesPerChannel ? request.samplesPerChannel : 8192ULL,
-            request.channelMask ? request.channelMask : 0x03);
+        return makeCaptureForRequest(request);
     }
 
     sv::CaptureRequest lastRequestSnapshot() {
@@ -248,7 +265,7 @@ void testBaseline() {
     CHECK(s.channelOffsets.size() == 4);
     CHECK(s.plot.x == 328.0f);
     CHECK(s.plot.y == 118.0f);
-    CHECK(s.plot.w == 1078.0f);
+    CHECK(s.plot.w == 914.0f);
     CHECK(s.plot.h == 668.0f);
     CHECK_NEAR(s.view.xMin, 0.0, 1e-12);
     CHECK_NEAR(s.view.xMax, 0.01, 1e-9);
@@ -429,6 +446,89 @@ void testPanAndReset() {
     }
 }
 
+void testVoltageRulersAndAcCoupling() {
+    const sv::Rect plot{328.0f, 118.0f, 1030.0f, 668.0f}; // two visible channels
+
+    // Each visible channel owns a ruler. Dragging CH1's ruler updates only
+    // CH1's offset/ruler reading; CH0 stays untouched.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 2;
+        const float rulerX = plot.right() + 91.5f; // CH1 column center (second of two)
+        const float startY = plot.y + 300.0f;
+        const float dy = 60.0f;
+        options.scheduledInputs = {
+            {1, mouseMotion(rulerX, startY)},
+            {1, mouseButton(true, rulerX, startY)},
+            {1, mouseMotion(rulerX, startY + dy * 0.5f)},
+            {1, mouseMotion(rulerX, startY + dy)},
+            {2, mouseButton(false, rulerX, startY + dy)},
+        };
+        const ScenarioResult r = runScenario("35_ruler_drag_channel", std::move(options));
+        const double unitsY = 2.4 / static_cast<double>(plot.h);
+        const double expectedOffset = -static_cast<double>(dy) * unitsY;
+        CHECK(r.state.rulerRects.size() == 2);
+        CHECK(r.state.rulerCenterVoltages.size() == 2);
+        CHECK(r.state.rulerRects[1].x >= r.state.rulerRects[0].right() - 0.01f);
+        CHECK(r.state.selected == 1);
+        CHECK_NEAR(r.state.channelOffsets[0], 0.0, 1e-9);
+        CHECK_NEAR(r.state.channelOffsets[1], expectedOffset, 0.02);
+        CHECK_NEAR(r.state.rulerCenterVoltages[0], 1.0, 0.02);
+        CHECK_NEAR(r.state.rulerCenterVoltages[1], 1.0 - expectedOffset, 0.03);
+    }
+
+    // Dragging empty canvas pans the shared view: both channel rulers shift
+    // together while channel offsets stay fixed.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 2;
+        const float startX = plot.x + 120.0f;
+        const float startY = plot.y + 30.0f;
+        const float dx = -80.0f;
+        const float dy = 35.0f;
+        options.scheduledInputs = {
+            {1, mouseMotion(startX, startY)},
+            {1, mouseButton(true, startX, startY)},
+            {1, mouseMotion(startX + dx * 0.5f, startY + dy * 0.5f)},
+            {1, mouseMotion(startX + dx, startY + dy)},
+            {2, mouseButton(false, startX + dx, startY + dy)},
+        };
+        const ScenarioResult r = runScenario("36_ruler_canvas_pan", std::move(options));
+        CHECK(r.state.rulerRects.size() == 2);
+        CHECK(r.state.rulerCenterVoltages.size() == 2);
+        CHECK_NEAR(r.state.channelOffsets[0], 0.0, 1e-9);
+        CHECK_NEAR(r.state.channelOffsets[1], 0.0, 1e-9);
+        const double expectedCenter = 1.0 + static_cast<double>(dy) * 2.4 /
+                                                static_cast<double>(plot.h);
+        CHECK_NEAR(r.state.rulerCenterVoltages[0], expectedCenter, 0.03);
+        CHECK_NEAR(r.state.rulerCenterVoltages[1], expectedCenter, 0.03);
+    }
+
+    // Switching CH0 to AC removes the DC part; the view refits vertically so
+    // the AC waveform/its ruler zero are centred around 0 V.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.screenshotFrames = 6;
+        click(options.scheduledInputs, 1, 276.0f, 159.0f); // CH0 coupling chip -> AC
+        const ScenarioResult r = runScenario("37_ac_coupling_zero", std::move(options));
+        CHECK(r.state.request.channels[0].acCoupling);
+        CHECK(r.state.captureId > 3000);
+        CHECK(r.state.view.yMin < -0.5);
+        CHECK(r.state.view.yMax > 0.5);
+        CHECK(r.state.rulerCenterVoltages.size() == 2);
+        CHECK_NEAR(r.state.rulerCenterVoltages[0], 0.0, 0.2);
+    }
+}
+
 void testOverviewDragAndResize() {
     const ScenarioResult baseline = runScenario("tmp_baseline", {});
     const sv::Rect plot = baseline.state.plot;
@@ -587,7 +687,7 @@ void testFitAndHover() {
 }
 
 void testFeatureControlsAndFft() {
-    const sv::Rect plot{328.0f, 118.0f, 1078.0f, 668.0f};
+    const sv::Rect plot{328.0f, 118.0f, 1030.0f, 668.0f};
 
     // MATH: add CH0 + CH1 -> a third channel "MATH" appears.
     {
@@ -831,8 +931,8 @@ void testFeatureControlsAndFft() {
         options.initialCapture = fake->makeCapture();
         options.screenshotFrames = 5;
         click(options.scheduledInputs, 1, 1275.0f, 94.0f); // FFT header button
-        click(options.scheduledInputs, 2, 1370.0f, 140.0f); // AVG chip
-        click(options.scheduledInputs, 3, 1308.0f, 140.0f); // window chip -> Hamming
+        click(options.scheduledInputs, 2, 1322.0f, 140.0f); // AVG chip
+        click(options.scheduledInputs, 3, 1260.0f, 140.0f); // window chip -> Hamming
         const ScenarioResult r = runScenario("28_fft_options", std::move(options));
         CHECK(r.state.fftMode);
         CHECK(r.state.fftAverage);
@@ -1018,6 +1118,7 @@ int main() {
     testWheelZoomYWithShift();
     testWheelZoomBothWithCtrl();
     testPanAndReset();
+    testVoltageRulersAndAcCoupling();
     testOverviewDragAndResize();
     testTransportAndChannelButtons();
     testFitAndHover();

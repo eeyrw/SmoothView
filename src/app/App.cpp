@@ -382,6 +382,17 @@ AppDebugState App::debugState() const {
         }
     }
     state.plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
+    const Layout layout = hasLayout_ ? lastLayout_ : computeLayout();
+    const std::vector<int> rulers = rulerChannelIndices();
+    state.rulerRects.reserve(rulers.size());
+    state.rulerCenterVoltages.reserve(rulers.size());
+    for (size_t i = 0; i < rulers.size(); ++i) {
+        state.rulerRects.push_back(rulerColumnRect(layout, i, rulers.size()));
+        const Channel& channel =
+            capture_->channels[static_cast<size_t>(rulers[i])];
+        state.rulerCenterVoltages.push_back(
+            view_.voltageAtY(layout.plot.centerY(), layout.plot) - channel.offset);
+    }
     state.shiftDown = shiftDown_;
     state.ctrlDown = ctrlDown_;
     state.request = request_;
@@ -470,6 +481,45 @@ int App::run() {
 // Layout
 // ---------------------------------------------------------------------------
 
+std::vector<int> App::rulerChannelIndices() const {
+    std::vector<int> indices;
+    if (!capture_) {
+        return indices;
+    }
+    for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
+        if (capture_->channels[static_cast<size_t>(i)].enabled) {
+            indices.push_back(i);
+        }
+    }
+    return indices;
+}
+
+Rect App::rulerColumnRect(const Layout& layout, size_t rulerIndex, size_t rulerCount) const {
+    const float count = static_cast<float>(std::max<size_t>(1, rulerCount));
+    const float width = layout.yAxis.w / count;
+    return {layout.yAxis.x + static_cast<float>(rulerIndex) * width, layout.yAxis.y, width,
+            layout.yAxis.h};
+}
+
+int App::rulerChannelAt(const Layout& layout, Vec2 point) const {
+    if (!capture_ || plotMode_ != PlotMode::Time || !layout.yAxis.contains(point)) {
+        return -1;
+    }
+    const std::vector<int> rulers = rulerChannelIndices();
+    if (rulers.empty()) {
+        return -1;
+    }
+    const float width = layout.yAxis.w / static_cast<float>(rulers.size());
+    if (!(width > 0.0f)) {
+        return -1;
+    }
+    const int column = static_cast<int>((point.x - layout.yAxis.x) / width);
+    if (column < 0 || static_cast<size_t>(column) >= rulers.size()) {
+        return -1;
+    }
+    return rulers[static_cast<size_t>(column)];
+}
+
 App::Layout App::computeLayout() const {
     Layout layout;
     SDL_GetWindowSize(window_, &layout.windowW, &layout.windowH);
@@ -491,7 +541,12 @@ App::Layout App::computeLayout() const {
 
     const float headerH = 44.0f;
     const float bottomArea = 112.0f;
-    const float rightAxisW = 74.0f;
+    // One colour-coded vertical ruler per visible channel. Wide layout still
+    // leaves the waveform area dominant at the minimum supported window size.
+    const size_t rulerCount =
+        std::max<size_t>(1, rulerChannelIndices().size());
+    const float rightAxisW =
+        rulerCount <= 1 ? 74.0f : std::max(74.0f, 58.0f * static_cast<float>(rulerCount) + 6.0f);
     const float plotW = std::max(180.0f, layout.canvasCard.w - rightAxisW);
     const float plotH = std::max(140.0f, layout.canvasCard.h - headerH - bottomArea);
     layout.plot = {layout.canvasCard.x, layout.canvasCard.y + headerH, plotW, plotH};
@@ -578,8 +633,14 @@ void App::drawFrame(uint64_t nowNs) {
     triggerLevelHit_ = Rect{};
     triggerPositionHit_ = Rect{};
 
-    if (dragMode_ == DragMode::None && !mouseDown_ && layout.plot.contains(mouse_)) {
-        hoveredChannel_ = hitTestChannel(mouse_);
+    if (dragMode_ == DragMode::None && !mouseDown_) {
+        if (plotMode_ == PlotMode::Time && layout.plot.contains(mouse_)) {
+            hoveredChannel_ = hitTestChannel(mouse_);
+        } else if (plotMode_ == PlotMode::Time && layout.yAxis.contains(mouse_)) {
+            hoveredChannel_ = rulerChannelAt(layout, mouse_);
+        } else {
+            hoveredChannel_ = -1;
+        }
     } else if (dragMode_ != DragMode::MoveChannel) {
         hoveredChannel_ = -1;
     }
@@ -1252,7 +1313,7 @@ void App::drawQuickControls(const Layout& layout) {
         {"WHEEL", "Zoom time / frequency"},
         {"SHIFT + WHEEL", "Zoom voltage / dB"},
         {"DRAG CANVAS", "Pan the active view"},
-        {"DRAG TRACE", "Move selected channel"},
+        {"DRAG TRACE", "Move channel + ruler"},
         {"DOUBLE-CLICK", "Reset view"},
         {"A / AUTO", "Auto range time + voltage"},
         {"F", "Toggle FFT spectrum"},
@@ -1339,6 +1400,7 @@ void App::drawAxesAndGrid(const Layout& layout) {
     const Rect& plot = layout.plot;
     const AxisTicks xt = makeTicks(view_.xMin, view_.xMax, 10);
     const AxisTicks yt = makeTicks(view_.yMin, view_.yMax, 8);
+    const std::vector<int> rulers = rulerChannelIndices();
 
     // Minor grid
     for (double t : xt.minor) {
@@ -1369,14 +1431,26 @@ void App::drawAxesAndGrid(const Layout& layout) {
         if (y < plot.y + 1.0f || y > plot.bottom() - 1.0f) {
             continue;
         }
-        const bool isZero = std::fabs(v) < yt.majorStep * 1e-6;
+        const bool isZero = rulers.empty() && std::fabs(v) < yt.majorStep * 1e-6;
         backend_.drawLine({plot.x + 1.5f, y}, {plot.right() - 1.5f, y},
                           isZero ? theme::gridZero : theme::gridMajor, 1.0f);
     }
 
-    // Tick marks and labels
+    // Per-channel zero reference lines (drawn in each channel's colour).
+    for (int index : rulers) {
+        const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+        const float zeroY = static_cast<float>(view_.yForVoltage(channel.offset, plot));
+        if (zeroY <= plot.y + 1.0f || zeroY >= plot.bottom() - 1.0f) {
+            continue;
+        }
+        const bool emphasized = index == selected_ || index == hoveredChannel_;
+        backend_.drawDashedLine({plot.x + 1.5f, zeroY}, {plot.right() - 1.5f, zeroY},
+                                channel.color.withAlpha(emphasized ? 0.34f : 0.16f), 1.0f,
+                                5.0f, 5.0f);
+    }
+
+    // Tick marks and labels: time axis.
     const float timeMaxAbs = std::max(std::fabs(view_.xMin), std::fabs(view_.xMax));
-    const float voltageMaxAbs = std::max(std::fabs(view_.yMin), std::fabs(view_.yMax));
     for (double t : xt.major) {
         const float x = static_cast<float>(view_.xForTime(t, plot));
         if (x < plot.x - 1.0f || x > plot.right() + 1.0f) {
@@ -1387,17 +1461,77 @@ void App::drawAxesAndGrid(const Layout& layout) {
         drawText(label, x, plot.bottom() + 11.5f,
                  mono(10.0f, theme::textMuted, FontWeight::Medium, HAlign::Center, VAlign::Middle));
     }
-    for (double v : yt.major) {
-        const float y = static_cast<float>(view_.yForVoltage(v, plot));
-        if (y < plot.y - 1.0f || y > plot.bottom() + 1.0f) {
+
+    if (rulers.empty()) {
+        // No visible channel: keep a neutral display-coordinate ruler.
+        const double voltageMaxAbs = std::max(std::fabs(view_.yMin), std::fabs(view_.yMax));
+        for (double v : yt.major) {
+            const float y = static_cast<float>(view_.yForVoltage(v, plot));
+            if (y < plot.y - 1.0f || y > plot.bottom() + 1.0f) {
+                continue;
+            }
+            backend_.drawLine({plot.right(), y}, {plot.right() + 4.0f, y}, theme::borderStrong,
+                              1.0f);
+            const bool isZero = std::fabs(v) < yt.majorStep * 1e-6;
+            const std::string label = formatTickValue(v, yt.majorStep, voltageMaxAbs, false);
+            drawText(label, plot.right() + 11.0f, y,
+                     mono(10.0f, isZero ? theme::textSecondary : theme::textMuted,
+                          FontWeight::Medium, HAlign::Left, VAlign::Middle));
+        }
+        return;
+    }
+
+    // One independent ruler per visible channel. Each ruler labels the actual
+    // signal voltage (display coordinate minus channel offset), so its zero
+    // tick aligns with the channel's zero sample even after moving the trace.
+    const size_t rulerCount = rulers.size();
+    const int targetTicks =
+        static_cast<int>(std::clamp<size_t>(9 - std::min<size_t>(rulerCount, 4), 5, 8));
+    for (size_t ruler = 0; ruler < rulerCount; ++ruler) {
+        const int index = rulers[ruler];
+        if (!capture_ || index < 0 ||
+            static_cast<size_t>(index) >= capture_->channels.size()) {
             continue;
         }
-        backend_.drawLine({plot.right(), y}, {plot.right() + 4.0f, y}, theme::borderStrong, 1.0f);
-        const bool isZero = std::fabs(v) < yt.majorStep * 1e-6;
-        const std::string label = formatTickValue(v, yt.majorStep, voltageMaxAbs, false);
-        drawText(label, plot.right() + 11.0f, y,
-                 mono(10.0f, isZero ? theme::textSecondary : theme::textMuted, FontWeight::Medium,
-                      HAlign::Left, VAlign::Middle));
+        const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+        const Rect column = rulerColumnRect(layout, ruler, rulerCount);
+        const bool emphasized = index == selected_ || index == hoveredChannel_;
+        if (ruler > 0) {
+            backend_.drawLine({column.x, plot.y}, {column.x, plot.bottom()}, theme::borderSoft,
+                              1.0f);
+        }
+
+        backend_.fillRect({column.x + 6.0f, plot.y + 3.0f,
+                           std::max(8.0f, column.w - 12.0f), 1.5f},
+                          channel.color.withAlpha(0.72f));
+        drawCaps(channel.name, column.x + 7.0f, plot.y + 13.5f, 8.4f, channel.color,
+                 FontWeight::Bold, HAlign::Left, VAlign::Middle, 0.95f);
+
+        const double channelMin = view_.yMin - channel.offset;
+        const double channelMax = view_.yMax - channel.offset;
+        const AxisTicks channelTicks = makeTicks(channelMin, channelMax, targetTicks);
+        const double channelMaxAbs =
+            std::max(std::fabs(channelMin), std::fabs(channelMax));
+        for (double v : channelTicks.major) {
+            const float y =
+                static_cast<float>(view_.yForVoltage(v + channel.offset, plot));
+            if (y < plot.y - 1.0f || y > plot.bottom() + 1.0f) {
+                continue;
+            }
+            const bool isZero = std::fabs(v) < channelTicks.majorStep * 1e-6;
+            backend_.drawLine({column.x, y}, {column.x + 4.5f, y},
+                              channel.color.withAlpha(emphasized ? 0.85f : 0.55f), 1.0f);
+            if (y < plot.y + 25.0f) {
+                continue; // channel header occupies the top of the ruler
+            }
+            const std::string label =
+                formatTickValue(v, channelTicks.majorStep, channelMaxAbs, false);
+            const Color labelColor = isZero ? channel.color
+                                            : channel.color.withAlpha(emphasized ? 0.92f : 0.74f);
+            drawText(label, column.x + 7.0f, y,
+                     mono(9.4f, labelColor, isZero ? FontWeight::Bold : FontWeight::Medium,
+                          HAlign::Left, VAlign::Middle));
+        }
     }
 }
 
@@ -1597,9 +1731,9 @@ void App::drawHoverOverlay(const Layout& layout) {
         if (!channel.enabled || static_cast<size_t>(sampleIndex) >= channel.samples.size()) {
             continue;
         }
-        const double voltage = static_cast<double>(channel.samples[static_cast<size_t>(sampleIndex)]) +
-                               channel.offset;
-        const float sy = static_cast<float>(view_.yForVoltage(voltage, plot));
+        const double voltage =
+            static_cast<double>(channel.samples[static_cast<size_t>(sampleIndex)]);
+        const float sy = static_cast<float>(view_.yForVoltage(voltage + channel.offset, plot));
         Row row;
         row.channel = static_cast<int>(i);
         row.screenY = sy;
@@ -2122,8 +2256,14 @@ void App::drawStatusBar(const Layout& layout, uint64_t /*nowNs*/) {
                           VAlign::Middle));
         } else {
             const double t = std::clamp(view_.timeAtX(mouse_.x, layout.plot), view_.xMin, view_.xMax);
-            const double v = std::clamp(view_.voltageAtY(mouse_.y, layout.plot), view_.yMin,
-                                        view_.yMax);
+            double v = std::clamp(view_.voltageAtY(mouse_.y, layout.plot), view_.yMin,
+                                  view_.yMax);
+            const int readoutChannel =
+                hoveredChannel_ >= 0 ? hoveredChannel_ : selected_;
+            if (readoutChannel >= 0 &&
+                static_cast<size_t>(readoutChannel) < capture_->channels.size()) {
+                v -= capture_->channels[static_cast<size_t>(readoutChannel)].offset;
+            }
             drawText("t " + formatSi(t, "s", 3, true), 18.0f, cy, mono(10.0f, theme::textSecondary,
                                                                      FontWeight::Medium, HAlign::Left,
                                                                      VAlign::Middle));
@@ -2437,6 +2577,12 @@ bool App::pollCaptureResult(uint64_t nowNs) {
             view_ = defaultView();
             pendingAutoFit_ = false;
             fftAutoView_ = true;
+        }
+        if (pendingVerticalFit_ && readyVersion >= pendingVerticalFitVersion_) {
+            // Coupling changes alter the DC content; refit Y only, keeping the
+            // user's current horizontal (time) zoom and pan.
+            pendingVerticalFit_ = false;
+            fitY(false);
         }
         sourceError_.clear();
         triggerWaiting_ = false;
@@ -3341,6 +3487,9 @@ void App::updateCursor() {
                 } else {
                     kind = hoveredChannel_ >= 0 ? CursorKind::NSResize : CursorKind::Grab;
                 }
+            } else if (plotMode_ == PlotMode::Time && layout.yAxis.contains(mouse_)) {
+                kind = rulerChannelAt(layout, mouse_) >= 0 ? CursorKind::NSResize
+                                                            : CursorKind::Default;
             } else if (plotMode_ == PlotMode::Time && layout.overview.contains(mouse_)) {
                 const Rect visible = overviewViewportRect(layout);
                 if (std::abs(mouse_.x - visible.x) <= 7.0f ||
@@ -3483,6 +3632,8 @@ void App::activateTarget(const HitTarget& target) {
             request_.channels[target.channel].acCoupling =
                 !request_.channels[target.channel].acCoupling;
             markConfigChanged(true);
+            pendingVerticalFit_ = true;
+            pendingVerticalFitVersion_ = configVersion_;
         }
         break;
     case Action::SetCaptureMode:
@@ -3671,6 +3822,23 @@ void App::handleMouseDown(const SDL_MouseButtonEvent& event) {
                 mouseDown_ = true;
                 dragMoved_ = false;
             }
+        }
+    } else if (plotMode_ == PlotMode::Time && layout.yAxis.contains(mouse_)) {
+        const int hit = rulerChannelAt(layout, mouse_);
+        if (hit >= 0) {
+            selected_ = hit;
+            statsDirty_ = true;
+            spectrumDirty_ = true;
+            dragMode_ = DragMode::MoveChannel;
+            dragChannel_ = hit;
+            dragStartOffset_ = capture_->channels[static_cast<size_t>(hit)].offset;
+            dragStartMouse_ = mouse_;
+            mouseDown_ = true;
+            dragMoved_ = false;
+            hoveredChannel_ = hit;
+        } else {
+            mouseDown_ = true;
+            dragMode_ = DragMode::None;
         }
     } else if (plotMode_ == PlotMode::Time && layout.overview.contains(mouse_)) {
         const Rect visible = overviewViewportRect(layout);
