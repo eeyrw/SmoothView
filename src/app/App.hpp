@@ -57,6 +57,7 @@ struct AppDebugState {
     std::vector<double> channelOffsets;
     std::vector<bool> channelEnabled;
     std::vector<std::string> channelNames;
+    std::vector<Measurements> channelMeasurements;
     Rect plot;
     /// Screen-space columns of the per-channel voltage rulers (time view).
     std::vector<Rect> rulerRects;
@@ -328,7 +329,7 @@ private:
     PlotMode plotMode_ = PlotMode::Time;
     int selected_ = 0;
     int hoveredChannel_ = -1;
-    Measurements selectedMeasurements_;
+    std::vector<Measurements> channelMeasurements_;
     bool statsDirty_ = true;
 
     // Math channel

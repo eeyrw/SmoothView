@@ -273,6 +273,10 @@ void testBaseline() {
     CHECK_NEAR(s.view.yMin, -3.9782, 0.02);
     CHECK_NEAR(s.view.yMax, 4.0218, 0.02);
     CHECK(s.captureId == 1000);
+    CHECK(s.channelMeasurements.size() == 4);
+    for (const sv::Measurements& m : s.channelMeasurements) {
+        CHECK(m.valid);
+    }
     std::printf("UI test renderer: %s\n", r.backendName.c_str());
 }
 
@@ -693,6 +697,28 @@ void testVdivControlsAndTimebaseLimit() {
         const sv::CaptureRequest applied = fake->lastRequestSnapshot();
         CHECK_NEAR(applied.trigger.levelVolts, 0.1, 0.02);
         CHECK(fake->acquireCount.load() >= 1);
+    }
+}
+
+void testMultiChannelMeasurements() {
+    auto fake = std::make_shared<FakeExternalSource>();
+    sv::AppOptions options;
+    options.captureSource = fake;
+    options.initialCapture = fake->makeCapture();
+    options.screenshotFrames = 3;
+    const ScenarioResult r =
+        runScenario("46_multi_channel_measurements", std::move(options));
+    CHECK(r.state.channelMeasurements.size() == 2);
+    if (r.state.channelMeasurements.size() == 2) {
+        const sv::Measurements& ch0 = r.state.channelMeasurements[0];
+        const sv::Measurements& ch1 = r.state.channelMeasurements[1];
+        CHECK(ch0.valid);
+        CHECK(ch1.valid);
+        CHECK_NEAR(ch0.vpp, 2.0, 0.02);
+        CHECK_NEAR(ch0.mean, 1.0, 0.05);
+        CHECK_NEAR(ch1.vpp, 0.0, 0.01);
+        CHECK_NEAR(ch1.mean, 0.1, 0.01);
+        CHECK_NEAR(ch1.rms, 0.1, 0.01);
     }
 }
 
@@ -1337,6 +1363,7 @@ int main() {
     testPanAndReset();
     testVoltageRulersAndAcCoupling();
     testVdivControlsAndTimebaseLimit();
+    testMultiChannelMeasurements();
     testOverviewDragAndResize();
     testTransportAndChannelButtons();
     testFitAndHover();

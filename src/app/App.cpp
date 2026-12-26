@@ -405,6 +405,7 @@ AppDebugState App::debugState() const {
             state.channelEnabled.push_back(channel.enabled);
             state.channelNames.push_back(channel.name);
         }
+        state.channelMeasurements = channelMeasurements_;
     }
     state.plot = hasLayout_ ? lastLayout_.plot : computeLayout().plot;
     const Layout layout = hasLayout_ ? lastLayout_ : computeLayout();
@@ -592,6 +593,14 @@ App::Layout App::computeLayout() const {
     layout.triggerPanel = {layout.sidebar.x + 16.0f, layout.mathRow.bottom() + 2.0f,
                            layout.sidebar.w - 32.0f, 116.0f};
     const float metricsTop = layout.triggerPanel.bottom() + 28.0f;
+    const size_t measurementChannels = rulerChannelIndices().size();
+    if (measurementChannels > 1) {
+        const float desired =
+            18.0f + static_cast<float>(measurementChannels) * 64.0f;
+        const float maxAvailable =
+            std::max(layout.metricsCardH, layout.sidebar.bottom() - metricsTop - 12.0f);
+        layout.metricsCardH = std::clamp(desired, layout.metricsCardH, maxAvailable);
+    }
     layout.metricsCard = {layout.sidebar.x + 16.0f, metricsTop, layout.sidebar.w - 32.0f,
                           layout.metricsCardH};
 
@@ -1034,7 +1043,28 @@ void App::drawSidebar(const Layout& layout) {
     const float headerY = layout.metricsCard.y - 14.0f;
     drawCaps("MEASUREMENTS", x, headerY, 9.4f, theme::textMuted, FontWeight::SemiBold,
              HAlign::Left, VAlign::Middle, 1.35f);
-    if (selected_ >= 0 && static_cast<size_t>(selected_) < capture_->channels.size()) {
+    if (plotMode_ == PlotMode::Time) {
+        const std::vector<int> visibleMeasureChannels = rulerChannelIndices();
+        if (visibleMeasureChannels.size() > 1) {
+            drawCaps(std::to_string(visibleMeasureChannels.size()) + " CHANNELS", right,
+                     headerY, 8.6f, theme::textMuted, FontWeight::SemiBold, HAlign::Right,
+                     VAlign::Middle, 1.0f);
+        } else if (visibleMeasureChannels.size() == 1) {
+            const Channel& channel =
+                capture_->channels[static_cast<size_t>(visibleMeasureChannels[0])];
+            const float nameW = backend_.measureText(
+                channel.name, mono(9.4f, theme::textSecondary, FontWeight::SemiBold,
+                                   HAlign::Right, VAlign::Middle)).x;
+            backend_.fillRect({right - nameW - 14.0f, headerY - 1.0f, 9.0f, 2.0f},
+                              channel.color);
+            drawText(channel.name, right, headerY,
+                     mono(9.4f, theme::textSecondary, FontWeight::SemiBold, HAlign::Right,
+                          VAlign::Middle));
+        } else {
+            drawCaps("NO VISIBLE CHANNEL", right, headerY, 8.6f, theme::textFaint,
+                     FontWeight::SemiBold, HAlign::Right, VAlign::Middle, 1.0f);
+        }
+    } else if (selected_ >= 0 && static_cast<size_t>(selected_) < capture_->channels.size()) {
         const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
         const std::string name = channel.name;
         const TextStyle nameStyle = mono(9.4f, theme::textSecondary, FontWeight::SemiBold,
@@ -1310,77 +1340,185 @@ void App::drawMeasurements(const Layout& layout) {
     backend_.fillRect({area.x, area.bottom() - 1.0f, area.w, 1.0f}, theme::border);
 
     const bool fftMode = plotMode_ == PlotMode::Fft;
-    const bool haveChannel =
-        selected_ >= 0 && capture_ && static_cast<size_t>(selected_) < capture_->channels.size();
-    const bool valid = haveChannel && (fftMode ? spectrum_.valid : selectedMeasurements_.valid);
-    if (!valid) {
-        drawText(fftMode ? "No spectrum available" : "No channel selected", area.x + 2.0f,
-                 area.centerY() - 9.0f,
+    auto drawEmpty = [&](const char* title, const char* hint) {
+        drawText(title, area.x + 2.0f, area.centerY() - 9.0f,
                  sans(11.5f, theme::textSecondary, FontWeight::Medium, HAlign::Left,
                       VAlign::Middle));
-        drawText(fftMode ? "Select a channel with visible samples"
-                         : "Click a trace or channel row to inspect it",
-                 area.x + 2.0f, area.centerY() + 10.0f,
+        drawText(hint, area.x + 2.0f, area.centerY() + 10.0f,
                  sans(10.0f, theme::textFaint, FontWeight::Regular, HAlign::Left,
                       VAlign::Middle));
-        return;
-    }
+    };
 
-    const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
-    const float halfW = area.w * 0.5f;
-    const float halfH = area.h * 0.5f;
-
-    backend_.fillRect({area.centerX() - 0.5f, area.y + 12.0f, 1.0f, area.h - 24.0f},
-                      theme::borderSoft);
-    backend_.fillRect({area.x, area.centerY() - 0.5f, area.w, 1.0f}, theme::borderSoft);
-
-    std::string values[4];
-    const char* labels[4];
-    if (fftMode) {
-        values[0] = formatSi(spectrum_.peakFrequency, "Hz", 2);
-        values[1] = formatDbValue(spectrum_.peakDbv, 1, true);
-        values[2] = formatSi(spectrum_.resolutionHz, "Hz", 2);
-        values[3] = spectrumWindowName(spectrum_.window);
-        labels[0] = "PEAK FREQ";
-        labels[1] = "PEAK LEVEL";
-        labels[2] = "RESOLUTION";
-        labels[3] = "WINDOW";
-    } else {
-        values[0] = formatSi(selectedMeasurements_.vpp, "V", 2);
-        values[1] = formatSi(selectedMeasurements_.rms, "V", 2);
-        values[2] = selectedMeasurements_.frequency > 0.0
-                        ? formatSi(selectedMeasurements_.frequency, "Hz", 2)
-                        : std::string("\xE2\x80\x94");
-        values[3] = formatSi(selectedMeasurements_.mean, "V", 3, true);
+    auto timeMetrics = [this](const Measurements& m, std::string values[4],
+                              const char* labels[4]) {
+        values[0] = formatSi(m.vpp, "V", 2);
+        values[1] = formatSi(m.rms, "V", 2);
+        values[2] = m.frequency > 0.0 ? formatSi(m.frequency, "Hz", 2)
+                                      : std::string("\xE2\x80\x94");
+        values[3] = formatSi(m.mean, "V", 3, true);
         labels[0] = "VPP";
         labels[1] = "RMS";
         labels[2] = "FREQUENCY";
         labels[3] = "MEAN";
+    };
+
+    if (fftMode) {
+        const bool haveChannel =
+            selected_ >= 0 && capture_ &&
+            static_cast<size_t>(selected_) < capture_->channels.size();
+        if (!haveChannel || !spectrum_.valid) {
+            drawEmpty("No spectrum available", "Select a channel with visible samples");
+            return;
+        }
+        const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
+        const float halfW = area.w * 0.5f;
+        const float halfH = area.h * 0.5f;
+        backend_.fillRect({area.centerX() - 0.5f, area.y + 12.0f, 1.0f, area.h - 24.0f},
+                          theme::borderSoft);
+        backend_.fillRect({area.x, area.centerY() - 0.5f, area.w, 1.0f}, theme::borderSoft);
+        std::string values[4] = {
+            formatSi(spectrum_.peakFrequency, "Hz", 2),
+            formatDbValue(spectrum_.peakDbv, 1, true),
+            formatSi(spectrum_.resolutionHz, "Hz", 2),
+            spectrumWindowName(spectrum_.window)};
+        const char* labels[4] = {"PEAK FREQ", "PEAK LEVEL", "RESOLUTION", "WINDOW"};
+        for (int cell = 0; cell < 4; ++cell) {
+            const int column = cell % 2;
+            const int rowIndex = cell / 2;
+            const float cellX =
+                area.x + static_cast<float>(column) * halfW + (column == 0 ? 2.0f : 14.0f);
+            const float cellY = area.y + static_cast<float>(rowIndex) * halfH;
+            const float labelY = cellY + halfH * 0.28f;
+            const float valueY = cellY + halfH * 0.66f;
+            backend_.fillRect({cellX, labelY - 1.0f, 8.0f, 2.0f}, channel.color);
+            drawCaps(labels[cell], cellX + 14.0f, labelY, 8.4f, theme::textMuted,
+                     FontWeight::SemiBold, HAlign::Left, VAlign::Middle, 1.15f);
+            const float valueW = backend_.measureText(
+                values[cell], mono(18.0f, theme::text, FontWeight::SemiBold, HAlign::Left,
+                                   VAlign::Middle)).x;
+            const float maxValueW = halfW - 22.0f;
+            float fontSize = 18.0f;
+            if (valueW > maxValueW && valueW > 0.0f) {
+                fontSize = std::max(11.0f, fontSize * maxValueW / valueW);
+            }
+            drawText(values[cell], cellX, valueY,
+                     mono(fontSize, theme::text, FontWeight::SemiBold, HAlign::Left,
+                          VAlign::Middle));
+        }
+        return;
     }
 
-    for (int cell = 0; cell < 4; ++cell) {
-        const int column = cell % 2;
-        const int rowIndex = cell / 2;
-        const float cellX = area.x + static_cast<float>(column) * halfW + (column == 0 ? 2.0f : 14.0f);
-        const float cellY = area.y + static_cast<float>(rowIndex) * halfH;
-        const float labelY = cellY + halfH * 0.28f;
-        const float valueY = cellY + halfH * 0.66f;
+    const std::vector<int> visibleChannels = rulerChannelIndices();
+    if (visibleChannels.empty()) {
+        drawEmpty("No visible channel", "Enable a channel to see its measurements");
+        return;
+    }
 
-        backend_.fillRect({cellX, labelY - 1.0f, 8.0f, 2.0f},
-                          channel.enabled ? channel.color : theme::textFaint);
-        drawCaps(labels[cell], cellX + 14.0f, labelY, 8.4f, theme::textMuted, FontWeight::SemiBold,
-                 HAlign::Left, VAlign::Middle, 1.15f);
-
-        const TextStyle valueStyle = mono(18.0f, theme::text, FontWeight::SemiBold, HAlign::Left,
-                                          VAlign::Middle);
-        const float valueW = backend_.measureText(values[cell], valueStyle).x;
-        const float maxValueW = halfW - 22.0f;
-        float fontSize = 18.0f;
-        if (valueW > maxValueW && valueW > 0.0f) {
-            fontSize = std::max(11.0f, fontSize * maxValueW / valueW);
+    if (visibleChannels.size() == 1) {
+        const int index = visibleChannels[0];
+        const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+        if (index < 0 || static_cast<size_t>(index) >= channelMeasurements_.size() ||
+            !channelMeasurements_[static_cast<size_t>(index)].valid) {
+            drawEmpty("No visible samples", "Move the time window onto captured data");
+            return;
         }
-        drawText(values[cell], cellX, valueY,
-                 mono(fontSize, theme::text, FontWeight::SemiBold, HAlign::Left, VAlign::Middle));
+        const Measurements& m = channelMeasurements_[static_cast<size_t>(index)];
+        std::string values[4];
+        const char* labels[4];
+        timeMetrics(m, values, labels);
+        const float halfW = area.w * 0.5f;
+        const float halfH = area.h * 0.5f;
+        backend_.fillRect({area.centerX() - 0.5f, area.y + 12.0f, 1.0f, area.h - 24.0f},
+                          theme::borderSoft);
+        backend_.fillRect({area.x, area.centerY() - 0.5f, area.w, 1.0f}, theme::borderSoft);
+        for (int cell = 0; cell < 4; ++cell) {
+            const int column = cell % 2;
+            const int rowIndex = cell / 2;
+            const float cellX =
+                area.x + static_cast<float>(column) * halfW + (column == 0 ? 2.0f : 14.0f);
+            const float cellY = area.y + static_cast<float>(rowIndex) * halfH;
+            const float labelY = cellY + halfH * 0.28f;
+            const float valueY = cellY + halfH * 0.66f;
+            backend_.fillRect({cellX, labelY - 1.0f, 8.0f, 2.0f}, channel.color);
+            drawCaps(labels[cell], cellX + 14.0f, labelY, 8.4f, theme::textMuted,
+                     FontWeight::SemiBold, HAlign::Left, VAlign::Middle, 1.15f);
+            const float valueW = backend_.measureText(
+                values[cell], mono(18.0f, theme::text, FontWeight::SemiBold, HAlign::Left,
+                                   VAlign::Middle)).x;
+            const float maxValueW = halfW - 22.0f;
+            float fontSize = 18.0f;
+            if (valueW > maxValueW && valueW > 0.0f) {
+                fontSize = std::max(11.0f, fontSize * maxValueW / valueW);
+            }
+            drawText(values[cell], cellX, valueY,
+                     mono(fontSize, theme::text, FontWeight::SemiBold, HAlign::Left,
+                          VAlign::Middle));
+        }
+        return;
+    }
+
+    // Multiple visible channels: one compact measurement block per channel so
+    // every channel's VPP/RMS/FREQUENCY/MEAN is shown simultaneously.
+    const float count = static_cast<float>(visibleChannels.size());
+    const float blockH = area.h / count;
+    const float halfW = area.w * 0.5f;
+    const float headerH = std::clamp(blockH * 0.24f, 14.0f, 18.0f);
+    for (size_t blockIndex = 0; blockIndex < visibleChannels.size(); ++blockIndex) {
+        const int index = visibleChannels[blockIndex];
+        const Channel& channel = capture_->channels[static_cast<size_t>(index)];
+        const float blockY = area.y + static_cast<float>(blockIndex) * blockH;
+        if (blockIndex > 0) {
+            backend_.fillRect({area.x, blockY, area.w, 1.0f}, theme::borderSoft);
+        }
+
+        backend_.fillRect({area.x + 2.0f, blockY + 8.0f, 8.0f, 2.0f}, channel.color);
+        drawText(channel.name, area.x + 15.0f, blockY + headerH * 0.56f,
+                 mono(9.4f, channel.color,
+                      index == selected_ ? FontWeight::Bold : FontWeight::SemiBold,
+                      HAlign::Left, VAlign::Middle));
+
+        const bool valid =
+            index >= 0 && static_cast<size_t>(index) < channelMeasurements_.size() &&
+            channelMeasurements_[static_cast<size_t>(index)].valid;
+        std::string values[4];
+        const char* labels[4];
+        if (valid) {
+            timeMetrics(channelMeasurements_[static_cast<size_t>(index)], values, labels);
+        } else {
+            for (std::string& value : values) {
+                value = "\xE2\x80\x94";
+            }
+            labels[0] = "VPP";
+            labels[1] = "RMS";
+            labels[2] = "FREQUENCY";
+            labels[3] = "MEAN";
+        }
+
+        const float gridTop = blockY + headerH;
+        const float rowH = (blockH - headerH) * 0.5f;
+        const float baseFont = std::clamp(rowH * 0.46f, 9.5f, 13.0f);
+        for (int cell = 0; cell < 4; ++cell) {
+            const int column = cell % 2;
+            const int rowIndex = cell / 2;
+            const float cellX =
+                area.x + static_cast<float>(column) * halfW + (column == 0 ? 2.0f : 10.0f);
+            const float cellY = gridTop + static_cast<float>(rowIndex) * rowH;
+            const float labelY = cellY + rowH * 0.28f;
+            const float valueY = cellY + rowH * 0.70f;
+            drawCaps(labels[cell], cellX, labelY, 7.8f, theme::textMuted, FontWeight::SemiBold,
+                     HAlign::Left, VAlign::Middle, 1.0f);
+            const float maxValueW = halfW - 18.0f;
+            const float valueW = backend_.measureText(
+                values[cell], mono(baseFont, theme::text, FontWeight::SemiBold, HAlign::Left,
+                                   VAlign::Middle)).x;
+            float fontSize = baseFont;
+            if (valueW > maxValueW && valueW > 0.0f) {
+                fontSize = std::max(8.8f, fontSize * maxValueW / valueW);
+            }
+            drawText(values[cell], cellX, valueY,
+                     mono(fontSize, theme::text, FontWeight::SemiBold, HAlign::Left,
+                          VAlign::Middle));
+        }
     }
 }
 
@@ -3609,14 +3747,19 @@ void App::clampView() {
 
 void App::recomputeMeasurements() {
     statsDirty_ = false;
-    if (!capture_ || selected_ < 0 ||
-        static_cast<size_t>(selected_) >= capture_->channels.size()) {
-        selectedMeasurements_ = Measurements{};
+    if (!capture_) {
+        channelMeasurements_.clear();
         return;
     }
-    const Channel& channel = capture_->channels[static_cast<size_t>(selected_)];
-    selectedMeasurements_ =
-        measureVisible(channel, capture_->sampleRate, view_.xMin, view_.xMax);
+    channelMeasurements_.assign(capture_->channels.size(), Measurements{});
+    for (size_t i = 0; i < capture_->channels.size(); ++i) {
+        const Channel& channel = capture_->channels[i];
+        if (!channel.enabled || channel.samples.empty()) {
+            continue;
+        }
+        channelMeasurements_[i] =
+            measureVisible(channel, capture_->sampleRate, view_.xMin, view_.xMax);
+    }
 }
 
 std::pair<double, double> App::overviewYRange() const {
