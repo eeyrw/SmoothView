@@ -399,6 +399,16 @@ void testMathAndSpectrum() {
     CHECK_NEAR(spec.peakDbv, -3.0103, 0.15);
     CHECK(spec.noiseFloorDbv < -100.0);
 
+    // DC bin is an RMS/DC level: a constant 1.0 V signal is 0 dBV at bin 0,
+    // not -3.01 dBV (which applies to AC sine amplitudes).
+    Channel dc;
+    dc.samples.assign(4096, 1.0f);
+    SpectrumResult dcSpec = computeSpectrum(dc, fs, 0.0, 1.0, 4096u,
+                                            SpectrumWindow::Rectangular);
+    CHECK(dcSpec.valid);
+    CHECK_NEAR(dcSpec.dbv[0], 0.0, 1e-4);
+    CHECK(dcSpec.noiseFloorDbv < -60.0);
+
     // Non-bin-centered 130 Hz: parabolic interpolation must land close.
     for (size_t i = 0; i < sine.samples.size(); ++i) {
         sine.samples[i] = static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * 130.0 *
@@ -505,6 +515,14 @@ void testTriggerAndCouplingCommands() {
     CHECK(computeTriggerHpos(25, 2, 8192) == 2048u);
     CHECK(computeTriggerHpos(1, 2, 8192) == 81u);
     CHECK(computeTriggerHpos(99, 2, 8192) == 8110u);
+    // Hardware cycle period conversion must return seconds (not nanoseconds):
+    // 249708 samples / 10 cycles at 25 MSa/s dual = ~0.9988 ms = ~1 kHz.
+    CHECK_NEAR(hardwareCyclePeriodSeconds(249708, 10, 2, 25'000'000.0), 0.000998832, 1e-12);
+    CHECK_NEAR(hardwareCyclePeriodSeconds(7989, 8, 2, 1'000'000.0), 0.000998625, 1e-12);
+    CHECK_NEAR(1.0 / hardwareCyclePeriodSeconds(249708, 10, 2, 25'000'000.0), 1001.1695,
+               0.01);
+    CHECK(hardwareCyclePeriodSeconds(100, 0, 2, 25'000'000.0) == 0.0);
+    CHECK(hardwareCyclePeriodSeconds(100, 2, 0, 25'000'000.0) == 0.0);
 }
 
 } // namespace

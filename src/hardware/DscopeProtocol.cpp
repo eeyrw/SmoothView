@@ -123,6 +123,19 @@ uint32_t computeTriggerHpos(int positionPercent, int channels, uint64_t limitSam
                                  static_cast<double>(limitSamples) / 200.0);
 }
 
+double hardwareCyclePeriodSeconds(uint32_t cycleTotalSamples, uint32_t cycleCount,
+                                  int enabledChannels, double sampleRateHz) {
+    if (cycleCount == 0 || enabledChannels <= 0 || !(sampleRateHz > 0.0)) {
+        return 0.0;
+    }
+    // DSView: tfactor = (2 / enabled_channels) * 1e9 / samplerate (ns/sample).
+    const double tfactor =
+        (2.0 / static_cast<double>(enabledChannels)) * 1'000'000'000.0 / sampleRateHz;
+    const double periodNs =
+        (static_cast<double>(cycleTotalSamples) / static_cast<double>(cycleCount)) * tfactor;
+    return periodNs * 1e-9;
+}
+
 std::string resolveBitstreamPath(const std::string& explicitPath,
                                  const std::string& executablePath) {
     namespace fs = std::filesystem;

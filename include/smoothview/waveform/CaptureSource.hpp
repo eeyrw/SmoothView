@@ -45,7 +45,7 @@ struct TriggerSettings {
     double levelVolts = 1.5;
     int positionPercent = 50; // horizontal trigger position, 1..99 %
     uint8_t margin = 8;       // noise sensitivity 0..15
-    uint64_t holdoffNs = 0;   // passed through to the DSO holdoff command
+    uint64_t holdoffNs = 0;   // nanoseconds (converted to 10 ns DSO ticks)
     /// Physical channel selected for free-running AUTO trigger (high nibble
     /// of the hardware trigger-source command, matching DSView's
     /// SR_CONF_TRIGGER_CHANNEL).

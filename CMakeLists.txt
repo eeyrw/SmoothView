@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(SmoothView
-    VERSION 0.7.13
+    VERSION 0.7.14
     DESCRIPTION "A direct-manipulation oscilloscope waveform UI built on SDL3"
     LANGUAGES CXX)
 

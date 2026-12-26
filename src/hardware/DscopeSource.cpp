@@ -928,16 +928,11 @@ struct DscopeSource::Impl {
             channel.hardwareCyclePulseSamples = measure.cyclePulseSamples;
             channel.hardwareCycleLowSamples = measure.cycleLowSamples;
             // Same conversion as DSView DsoSignal::paint_mid: hardware cycle
-            // counters are expressed in base-channel sample clocks.
-            const double tfactor =
-                (2.0 / static_cast<double>(enabledChannels)) * 1'000'000'000.0 /
-                std::max(1.0, actualSampleRate);
-            channel.hardwarePeriodSeconds =
-                measure.cycleCount > 0
-                    ? (static_cast<double>(measure.cycleTotalSamples) /
-                       static_cast<double>(measure.cycleCount)) *
-                          tfactor
-                    : 0.0;
+            // counters are expressed in base-channel sample clocks. Convert
+            // the resulting nanosecond period to SI seconds for Auto.
+            channel.hardwarePeriodSeconds = hardwareCyclePeriodSeconds(
+                measure.cycleTotalSamples, measure.cycleCount, enabledChannels,
+                actualSampleRate);
             channel.hardwareCycles =
                 static_cast<double>(measure.cycleCount) +
                 ((measure.pulseLevel && measure.cycleLowSamples == 0) ? 1.0 : 0.0);

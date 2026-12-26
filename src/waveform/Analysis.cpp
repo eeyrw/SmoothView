@@ -342,7 +342,10 @@ SpectrumResult computeSpectrum(const Channel& channel, double sampleRate, double
         if (k > 0 && k < half) {
             amplitude *= 2.0;
         }
-        const double rms = std::max(amplitude / std::sqrt(2.0), 1e-12);
+        // DC (bin 0) is already an RMS/DC value; only AC components divide by
+        // sqrt(2) when converting amplitude to RMS. Nyquist is likewise a
+        // single-sided bin whose amplitude already represents the component.
+        const double rms = std::max(k == 0 ? amplitude : amplitude / std::sqrt(2.0), 1e-12);
         magnitudes[k] = static_cast<float>(20.0 * std::log10(rms));
     }
 #else
@@ -358,7 +361,7 @@ SpectrumResult computeSpectrum(const Channel& channel, double sampleRate, double
         if (k > 0 && k < half) {
             amplitude *= 2.0;
         }
-        const double rms = std::max(amplitude / std::sqrt(2.0), 1e-12);
+        const double rms = std::max(k == 0 ? amplitude : amplitude / std::sqrt(2.0), 1e-12);
         magnitudes[k] = static_cast<float>(20.0 * std::log10(rms));
     }
 #endif

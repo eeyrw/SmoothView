@@ -497,6 +497,13 @@ int main(int argc, char** argv) {
     }
 
     uint8_t hdl[5] = {};
+    // Clear CTR0 before reading I2C_STATUS like DSView / DscopeSource.open():
+    // DSView may leave CTR0 in a special state that corrupts this read.
+    const uint8_t zeroCtr0 = 0;
+    if (device.ctlWrite(CtlDest::I2cReg, 0x70, &zeroCtr0, 1) < 0) {
+        std::fprintf(stderr, "error: failed to clear CTR0 before HDL check\n");
+        return 1;
+    }
     if (device.ctlRead(CtlDest::I2cStatus, 0, hdl, sizeof(hdl)) != static_cast<int>(sizeof(hdl)) ||
         hdl[kHdlVersionAddr] != kExpectedHdlVersion) {
         std::fprintf(stderr, "error: HDL version mismatch (got 0x%02X, need 0x%02X)\n",

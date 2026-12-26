@@ -24,7 +24,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.7.13";
+constexpr const char* kVersion = "0.7.14";
 
 struct CommandLine {
     int width = 1500;
@@ -215,10 +215,12 @@ bool parseArgs(int argc, char** argv, CommandLine& options) {
                      singleChannel ? "200" : "100");
         return false;
     }
+    const uint64_t maxSamples = singleChannel ? 2'000'000 : 1'000'000;
     if (options.samplesPerChannel < 1024 || options.samplesPerChannel % 1024 != 0 ||
-        options.samplesPerChannel > 2'000'000) {
+        options.samplesPerChannel > maxSamples) {
         std::fprintf(stderr,
-                     "SmoothView: --samples must be a multiple of 1024 in [1024, 2000000]\n");
+                     "SmoothView: --samples must be a multiple of 1024 in [1024, %llu]\n",
+                     static_cast<unsigned long long>(maxSamples));
         return false;
     }
     if (!isSupportedVdiv(static_cast<uint64_t>(options.vdivMv))) {

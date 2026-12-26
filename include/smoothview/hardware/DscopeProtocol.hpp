@@ -254,12 +254,18 @@ uint8_t triggerCodeForVoltage(double levelVolts, uint16_t vdivMv,
 /// and optional auto-trigger channel high nibble.
 uint64_t makeTriggerSourceCommand(uint8_t sourceLowNibble, uint8_t channelHighNibble = 0);
 uint64_t makeTriggerValueCommand(uint8_t ch0Value, uint8_t ch1Value);
-/// DSO trigger holdoff command takes 10 ns ticks (DSView UI divides its
+/// Hardware trigger holdoff command takes 10 ns ticks (DSView UI divides its
 /// nanosecond value by 10 before calling SR_CONF_TRIGGER_HOLDOFF).
 inline constexpr uint64_t triggerHoldoffUnitNs = 10;
 inline constexpr uint64_t triggerHoldoffTicksForNs(uint64_t holdoffNs) {
     return (holdoffNs + triggerHoldoffUnitNs / 2) / triggerHoldoffUnitNs;
 }
+
+/// Converts FPGA cycle counters into SI seconds. DSView's intermediate
+/// `tfactor` yields nanoseconds; callers here want seconds so Auto compares
+/// directly with viewport spans and horizontal divisions in seconds.
+double hardwareCyclePeriodSeconds(uint32_t cycleTotalSamples, uint32_t cycleCount,
+                                  int enabledChannels, double sampleRateHz);
 
 uint64_t makeTriggerSlopeCommand(bool falling);
 uint64_t makeTriggerPositionCommand(uint32_t triggerHpos);
