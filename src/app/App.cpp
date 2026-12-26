@@ -348,13 +348,14 @@ std::string formatCount(size_t count) {
 
 Color alpha(Color c, float a) { return c.withAlpha(a); }
 
-std::string formatHardwareVdiv(uint16_t vdivMv) {
-    char buffer[32];
-    if (vdivMv >= 1000) {
-        std::snprintf(buffer, sizeof(buffer), "%.3f V/div",
-                      static_cast<double>(vdivMv) / 1000.0);
+std::string formatHardwareInputRange(uint16_t vdivMv) {
+    // Hardware vdiv spans 10 vertical divisions full-scale, i.e. +/-5*vdiv.
+    const double halfRange = static_cast<double>(vdivMv) / 200.0;
+    char buffer[40];
+    if (halfRange >= 1.0) {
+        std::snprintf(buffer, sizeof(buffer), "INPUT \xC2\xB1%.2f V", halfRange);
     } else {
-        std::snprintf(buffer, sizeof(buffer), "%u mV/div", static_cast<unsigned>(vdivMv));
+        std::snprintf(buffer, sizeof(buffer), "INPUT \xC2\xB1%.0f mV", halfRange * 1000.0);
     }
     return buffer;
 }
@@ -1164,9 +1165,10 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
     const int hardwareChannel = channel.name == "CH0" ? 0
                                 : (channel.name == "CH1" ? 1 : -1);
     if (hardwareChannel >= 0) {
-        // Per-channel hardware acquisition gear. The stepper lives directly on
-        // the channel row so its relationship to that channel is obvious.
-        const float controlStart = row.right() - 16.0f - 136.0f;
+        // Per-channel hardware input range (ADC gain / clipping window). The
+        // +/- controls step the front-end gain; this is intentionally labeled
+        // as input range rather than display-grid V/div.
+        const float controlStart = row.right() - 16.0f - 156.0f;
         const TextStyle subStyle = sans(10.1f, enabled ? theme::textMuted : alpha(theme::textFaint, 0.8f),
                                         FontWeight::Regular, HAlign::Left, VAlign::Middle);
         const float subtitleX = titleX + nameW + 8.0f;
@@ -1191,8 +1193,8 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
             }
         }
         const Rect minusRect{controlStart, titleCy - 12.0f, 24.0f, 24.0f};
-        const Rect valueRect{controlStart + 28.0f, titleCy - 12.0f, 80.0f, 24.0f};
-        const Rect plusRect{controlStart + 112.0f, titleCy - 12.0f, 24.0f, 24.0f};
+        const Rect valueRect{controlStart + 28.0f, titleCy - 12.0f, 100.0f, 24.0f};
+        const Rect plusRect{controlStart + 132.0f, titleCy - 12.0f, 24.0f, 24.0f};
         auto drawStepButton = [&](const Rect& rect, const char* label, Action action,
                                   bool stepEnabled) {
             const ButtonVisual visual = buttonVisual(rect, action, hardwareChannel);
@@ -1213,8 +1215,8 @@ void App::drawChannelCard(const Layout& layout, int index, const Rect& row, uint
         };
         drawStepButton(minusRect, "-", Action::VdivDown, canDown);
         backend_.fillRoundedRect(valueRect, 3.0f, theme::button);
-        drawText(formatHardwareVdiv(vdivMv), valueRect.centerX(), titleCy + 0.5f,
-                 mono(9.2f, enabled ? theme::text : theme::textMuted, FontWeight::SemiBold,
+        drawText(formatHardwareInputRange(vdivMv), valueRect.centerX(), titleCy + 0.5f,
+                 mono(8.7f, enabled ? theme::text : theme::textMuted, FontWeight::SemiBold,
                       HAlign::Center, VAlign::Middle));
         drawStepButton(plusRect, "+", Action::VdivUp, canUp);
     } else {
@@ -1633,7 +1635,7 @@ void App::drawCanvas(const Layout& layout, uint64_t /*nowNs*/) {
             const AxisTicks xt = makeTicks(view_.xMin, view_.xMax, 10);
             const AxisTicks yt = makeTicks(view_.yMin, view_.yMax, 8);
             xReadout = "X " + formatSi(xt.majorStep, "s", 3) + " / div (major)";
-            yReadout = "Y " + formatSi(yt.majorStep, "V", 3) + " / div (major)";
+            yReadout = "VIEW Y " + formatSi(yt.majorStep, "V", 3) + " / div (major)";
         }
         drawText(xReadout, cursorX, cy + 0.5f, readoutStyle);
         cursorX += backend_.measureText(xReadout, readoutStyle).x + 16.0f;

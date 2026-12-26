@@ -574,7 +574,7 @@ void testVdivControlsAndTimebaseLimit() {
         options.captureSource = fake;
         options.initialCapture = fake->makeCapture();
         options.screenshotFrames = 4;
-        click(options.scheduledInputs, 1, 168.0f, 207.0f); // CH1 card V/div -
+        click(options.scheduledInputs, 1, 148.0f, 207.0f); // CH1 INPUT RANGE -
         const ScenarioResult r = runScenario("40_ch1_manual_vdiv", std::move(options));
         CHECK(r.state.request.channels[1].vdivMv == 500);
         CHECK(r.state.request.channels[0].vdivMv != 500);
