@@ -497,6 +497,10 @@ void testTriggerAndCouplingCommands() {
     CHECK(makeTriggerPositionCommand(4096) == (0x20ULL + (4096ULL << 8)));
     CHECK(makeTriggerMarginCommand(8) == (0x40ULL + (8ULL << 8)));
     CHECK(makeTriggerHoldoffCommand(0) == 0x58ULL);
+    CHECK(makeTriggerHoldoffCommand(10'000) == (0x58ULL + (10'000ULL << 8)));
+    CHECK(triggerHoldoffTicksForNs(0) == 0u);
+    CHECK(triggerHoldoffTicksForNs(100'000) == 10'000u); // 100 us UI step
+    CHECK(triggerHoldoffTicksForNs(5'000'000) == 500'000u);
     CHECK(computeTriggerHpos(50, 2, 8192) == 4096u);
     CHECK(computeTriggerHpos(25, 2, 8192) == 2048u);
     CHECK(computeTriggerHpos(1, 2, 8192) == 81u);

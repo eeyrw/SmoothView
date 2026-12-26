@@ -129,6 +129,7 @@ struct DscopeSource::Impl {
     CaptureRequest appliedConfig{};
     bool acSettlingNeeded = false;
     uint32_t currentTriggerHpos = 0;
+    uint8_t currentAutoChannel = 0;
     std::array<std::array<FrontendConfig, kVdivCount>, kChannels> frontend{};
     std::array<ChannelCalibration, kChannels> calibration{};
 
@@ -508,6 +509,11 @@ struct DscopeSource::Impl {
             actualSamples * static_cast<uint64_t>(enabledChannels) + kUsb2HeaderSize, 512));
         currentTriggerHpos = computeTriggerHpos(
             request.trigger.positionPercent, enabledChannels, limitSamples);
+        uint8_t autoChannel = request.trigger.autoChannel;
+        if (autoChannel > 1 || !(mask & (1u << autoChannel))) {
+            autoChannel = (mask == 0x02u) ? 1 : 0;
+        }
+        currentAutoChannel = autoChannel;
         return true;
     }
 
@@ -537,6 +543,131 @@ struct DscopeSource::Impl {
             return true;
         }
 
+        const bool sameAnalogTopology =
+            hasAppliedConfig && appliedConfig.channelMask == request.channelMask &&
+            appliedConfig.channels[0].acCoupling == request.channels[0].acCoupling &&
+            appliedConfig.channels[1].acCoupling == request.channels[1].acCoupling;
+        const bool single = enabledChannels == 1;
+        auto sendVdiv = [&](int ch) -> bool {
+            const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
+            if (fe.vgain == 0) {
+                error = "unsupported vertical scale for DSCope U2P20";
+                return false;
+            }
+            uint64_t vgain = fe.vgain;
+            if (single && fe.combComp != 0) {
+                vgain += static_cast<uint64_t>(static_cast<uint8_t>(fe.combComp)) << 8;
+            }
+            return run(0x08ULL + (static_cast<uint64_t>(ch) << 7) + vgain, "vdiv");
+        };
+        auto sendOffset = [&](int ch) -> bool {
+            const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
+            const double comb =
+                combCompensateForOffset(currentOffset[ch], fe.combComp, enabledChannels);
+            return run(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff, comb),
+                       "offset");
+        };
+        auto sendTriggerValue = [&]() -> bool {
+            const TriggerSettings& trigger = request.trigger;
+            const uint8_t triggerCode[kChannels] = {
+                triggerCodeForVoltage(trigger.levelVolts, currentVdiv[0], currentOffset[0]),
+                triggerCodeForVoltage(trigger.levelVolts, currentVdiv[1], currentOffset[1])};
+            return run(makeTriggerValueCommand(triggerCode[0], triggerCode[1]), "trigger value");
+        };
+
+        if (sameAnalogTopology) {
+            // Medium path (DSView-style config setters): only front-end,
+            // sampling, trigger and ARM-window settings changed. Do not clear
+            // CTR0 / reprogram COMB / re-run sync or coupling, and do not pay
+            // the AC settling delay again. This makes closed-loop Auto steps
+            // much faster on real hardware.
+            bool vdivChanged = false;
+            bool offsetChanged = false;
+            for (int ch = 0; ch < kChannels; ++ch) {
+                const uint16_t requestedVdiv = request.channels[ch].vdivMv
+                                                   ? request.channels[ch].vdivMv
+                                                   : request.vdivMv;
+                const uint16_t appliedVdiv = appliedConfig.channels[ch].vdivMv
+                                                 ? appliedConfig.channels[ch].vdivMv
+                                                 : appliedConfig.vdivMv;
+                const uint16_t appliedOffset =
+                    clampOffsetCode(appliedConfig.channels[ch].offsetCode);
+                if (requestedVdiv != appliedVdiv) {
+                    vdivChanged = true;
+                }
+                if (currentOffset[ch] != appliedOffset) {
+                    offsetChanged = true;
+                }
+            }
+            if (vdivChanged) {
+                for (int ch = 0; ch < kChannels; ++ch) {
+                    const uint16_t requestedVdiv = request.channels[ch].vdivMv
+                                                       ? request.channels[ch].vdivMv
+                                                       : request.vdivMv;
+                    const uint16_t appliedVdiv = appliedConfig.channels[ch].vdivMv
+                                                     ? appliedConfig.channels[ch].vdivMv
+                                                     : appliedConfig.vdivMv;
+                    if (requestedVdiv != appliedVdiv && !sendVdiv(ch)) {
+                        return false;
+                    }
+                }
+            }
+            if (offsetChanged) {
+                for (int ch = 0; ch < kChannels; ++ch) {
+                    const uint16_t appliedOffset =
+                        clampOffsetCode(appliedConfig.channels[ch].offsetCode);
+                    if (currentOffset[ch] != appliedOffset && !sendOffset(ch)) {
+                        return false;
+                    }
+                }
+            }
+            if (divider != computeSampleDivider(
+                               static_cast<uint64_t>(kDsoModeMaxSampleRateHz),
+                               appliedConfig.sampleRateHz ? appliedConfig.sampleRateHz
+                                                          : config.sampleRateHz,
+                               enabledChannels)) {
+                if (!run(0x18ULL + (static_cast<uint64_t>(divider) << 8), "samplerate")) {
+                    return false;
+                }
+            }
+            const TriggerSettings& trigger = request.trigger;
+            const TriggerSettings& oldTrigger = appliedConfig.trigger;
+            if (trigger.positionPercent != oldTrigger.positionPercent ||
+                request.samplesPerChannel != appliedConfig.samplesPerChannel ||
+                request.channelMask != appliedConfig.channelMask) {
+                if (!run(makeTriggerPositionCommand(currentTriggerHpos), "trigger position")) {
+                    return false;
+                }
+            }
+            if (trigger.falling != oldTrigger.falling &&
+                !run(makeTriggerSlopeCommand(trigger.falling), "trigger slope")) {
+                return false;
+            }
+            if ((trigger.source != oldTrigger.source || currentAutoChannel != oldTrigger.autoChannel) &&
+                !run(makeTriggerSourceCommand(static_cast<uint8_t>(trigger.source),
+                                              currentAutoChannel),
+                     "trigger source")) {
+                return false;
+            }
+            if ((trigger.levelVolts != oldTrigger.levelVolts || vdivChanged || offsetChanged) &&
+                !sendTriggerValue()) {
+                return false;
+            }
+            if (trigger.margin != oldTrigger.margin &&
+                !run(makeTriggerMarginCommand(trigger.margin), "trigger margin")) {
+                return false;
+            }
+            if (trigger.holdoffNs != oldTrigger.holdoffNs &&
+                !run(makeTriggerHoldoffCommand(triggerHoldoffTicksForNs(trigger.holdoffNs)),
+                     "trigger holdoff")) {
+                return false;
+            }
+            appliedConfig = request;
+            appliedConfig.trigger.autoChannel = currentAutoChannel;
+            hasAppliedConfig = true;
+            return true;
+        }
+
         if (!applyDigitalCalibration(error)) {
             return false;
         }
@@ -560,7 +691,6 @@ struct DscopeSource::Impl {
         if (!run(0xA5A5A500ULL, "sync")) {
             return false;
         }
-        const bool single = enabledChannels == 1;
         const bool activeChannel0 = (channelMask & 0x01u) != 0;
         for (int ch = 0; ch < kChannels; ++ch) {
             // Dual channel uses 0x0E00; single channel routes the active ADC
@@ -583,20 +713,7 @@ struct DscopeSource::Impl {
             return false;
         }
         for (int ch = 0; ch < kChannels; ++ch) {
-            const FrontendConfig& fe = frontendFor(ch, currentVdiv[ch]);
-            if (fe.vgain == 0) {
-                error = "unsupported vertical scale for DSCope U2P20";
-                return false;
-            }
-            uint64_t vgain = fe.vgain;
-            if (single && fe.combComp != 0) {
-                vgain += static_cast<uint64_t>(static_cast<uint8_t>(fe.combComp)) << 8;
-            }
-            const double comb =
-                combCompensateForOffset(currentOffset[ch], fe.combComp, enabledChannels);
-            if (!run(0x08ULL + (static_cast<uint64_t>(ch) << 7) + vgain, "vdiv") ||
-                !run(makeOffsetCommand(ch, currentOffset[ch], fe.vposTrans, fe.preoff, comb),
-                     "offset")) {
+            if (!sendVdiv(ch) || !sendOffset(ch)) {
                 return false;
             }
         }
@@ -605,20 +722,19 @@ struct DscopeSource::Impl {
         }
 
         const TriggerSettings& trigger = request.trigger;
-        const uint8_t triggerCode[kChannels] = {
-            triggerCodeForVoltage(trigger.levelVolts, currentVdiv[0], currentOffset[0]),
-            triggerCodeForVoltage(trigger.levelVolts, currentVdiv[1], currentOffset[1])};
         if (!run(makeTriggerPositionCommand(currentTriggerHpos), "trigger position") ||
             !run(makeTriggerSlopeCommand(trigger.falling), "trigger slope") ||
             !run(makeTriggerSourceCommand(static_cast<uint8_t>(trigger.source),
-                                          trigger.autoChannel),
+                                          currentAutoChannel),
                  "trigger source") ||
-            !run(makeTriggerValueCommand(triggerCode[0], triggerCode[1]), "trigger value") ||
+            !sendTriggerValue() ||
             !run(makeTriggerMarginCommand(trigger.margin), "trigger margin") ||
-            !run(makeTriggerHoldoffCommand(trigger.holdoffNs), "trigger holdoff")) {
+            !run(makeTriggerHoldoffCommand(triggerHoldoffTicksForNs(trigger.holdoffNs)),
+                 "trigger holdoff")) {
             return false;
         }
         appliedConfig = request;
+        appliedConfig.trigger.autoChannel = currentAutoChannel;
         hasAppliedConfig = true;
         return true;
     }

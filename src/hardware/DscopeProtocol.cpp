@@ -113,8 +113,8 @@ uint64_t makeTriggerMarginCommand(uint8_t margin) {
     return 0x40ULL + (static_cast<uint64_t>(margin & 0x0Fu) << 8);
 }
 
-uint64_t makeTriggerHoldoffCommand(uint64_t holdoff) {
-    return 0x58ULL + (holdoff << 8);
+uint64_t makeTriggerHoldoffCommand(uint64_t holdoffTicks) {
+    return 0x58ULL + (holdoffTicks << 8);
 }
 
 uint32_t computeTriggerHpos(int positionPercent, int channels, uint64_t limitSamples) {
