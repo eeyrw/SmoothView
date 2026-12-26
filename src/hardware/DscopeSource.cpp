@@ -30,6 +30,12 @@ constexpr size_t kVgaInfoSize = 17;
 constexpr uint16_t kZeroBaseAddr = 0x40;
 constexpr uint16_t kZeroBigAddr = 0x20;
 constexpr uint16_t kZeroBigBase = static_cast<uint16_t>(kZeroBigAddr << 8);
+// The U2P20 AC-coupling network needs ~100 ms to remove the input DC bias.
+// Capturing immediately after switching from DC leaves a ~+0.45 V transient,
+// which makes the waveform sit above its 0 V reference. The front-end switch
+// is reset by the DSO sync/arm path on every acquisition, so AC captures wait
+// for the coupling network to settle before arming.
+constexpr int kAcCouplingSettleMs = 180;
 
 constexpr int kVdivCount = static_cast<int>(sizeof(kU2P20VgaTable) / sizeof(kU2P20VgaTable[0]));
 
@@ -520,6 +526,8 @@ struct DscopeSource::Impl {
         for (int ch = 0; ch < kChannels; ++ch) {
             // Dual channel uses 0x0E00; single channel routes the active ADC
             // path through 0x1600 (CH0) or 0x1A00 (CH1). AC clears bit 8.
+            // Re-send on every acquisition: the DSO sync/arm path resets the
+            // front-end switch to DC, and AC needs time to settle afterwards.
             const bool ac = request.channels[ch].acCoupling;
             if (!run(makeCouplingCommand(ch, ac, single, activeChannel0),
                      ac ? "AC coupling" : "DC coupling")) {
@@ -649,6 +657,9 @@ struct DscopeSource::Impl {
         failure = CaptureFailure::None;
         if (!configureDso(request, error)) {
             return nullptr;
+        }
+        if (request.channels[0].acCoupling || request.channels[1].acCoupling) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kAcCouplingSettleMs));
         }
         if (!arm(error)) {
             return nullptr;

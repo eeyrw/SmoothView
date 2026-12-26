@@ -476,7 +476,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 `DSL_CTL_NVM`（dest 12）读取通过 `ctlRead(dest=12, offset=addr, len)` 完成；写入未实现。
 
-## 9. SmoothView 硬件后端现状（v0.6.4）
+## 9. SmoothView 硬件后端现状（v0.6.5）
 
 已实现并接入 UI 的部分：
 
@@ -504,7 +504,7 @@ SmoothView v0.4.x 的 `DscopeSource::open()` 会按通道读取上述两个 EEPR
 
 - 动态采样率/深度：25 MHz × 262144、50 MHz × 400384、100 MHz × 400000、100 MHz × 1,000,000 均成功；默认 25 MHz × 262144 单次约 200–320 ms。
 - 逐通道 V/div 与 offset：同一请求中 CH0=500 mV/div/offset 200、CH1=1000 mV/div/offset 128 能同时正确换算；offset 代码与 `hw_offset` 一一对应。
-- AC 耦合：CH0 1 kHz 方波（0–2.94 V，DC 均值约 +1.45 V）切换 AC 后均值约 +0.05 V，范围约 ±1.49 V。
+- AC 耦合：CH0 1 kHz 方波（0–2.94 V，DC 均值约 +1.45 V）切换 AC 后均值约 0 V（约 +0.02～+0.06 V），范围约 ±1.5 V。实测发现若在写入 AC 耦合命令后立刻 START，前端隔直网络尚未建立，会残留约 +0.45 V 偏移，导致 0 V 线偏在方波中心下方；写入 AC 命令后等待约 180 ms 再 ARM/START 后偏移消失。该方波本身是单极性 0–3 V，DC 耦合时 0 V 线在低电平（底部）属于正常物理读数。
 - 触发：CH0 上升/下降沿与 AUTO 源均能触发；1.5 V 上升沿在 50 MSa/s × 400384 点下恰好落在 50% 位置；触发源/斜率/电平/位置命令语义已确认。切换单通道时若触发源引用被禁用通道，SmoothView 自动回落 AUTO，避免硬件超时；CH0 单通道 200 MSa/s 触发沿位置也已验证。
 - 无触发事件（已实机矩阵排查）：非 AUTO 触发源且没有信号跨过电平/触发条件不满足时，硬件约 0.3 s 后返回触发头 `status bit0=0` 与空状态块 `pkt_id=0xA500`、`vlen=0`、`sample_divider` 与请求一致；该行为与触发源（CH0/CH1/C0&C1/C0|C1）、单/双通道、采样率（10 kSa/s–200 MSa/s）、点数（8 kpts–2 Mpts）、电平、余量及 holdoff 无关。SmoothView 用 `isDsoNoTriggerResponse()` 严格核对上述字段后分类为可重试的 `CaptureFailure::TriggerTimeout`，保留上一帧并显示 `WAITING`，后台持续重试直到信号出现；停止或切换配置后的旧请求超时不会污染状态，AUTO 模式下若出现空包仍按真实错误处理。
 - 触发源校验：后端与 UI 共用 `triggerSourceMatchesChannels()`；单通道模式下引用已禁用通道或组合触发会在配置阶段立即报错/回落，不会访问硬件后伪装成无触发等待。
