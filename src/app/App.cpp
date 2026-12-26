@@ -1903,29 +1903,30 @@ void App::drawWaveforms(const Layout& layout) {
         const Color color = channel.color;
         if (!trace.envelopeSegments.empty()) {
             // Standard oscilloscope peak-detect mode: independent solid
-            // vertical min/max bars one physical pixel wide. The width must be
-            // exactly one physical column; extra overlap spills into adjacent
-            // pixels and makes the trace look thick/blurred.
+            // vertical min/max bars per physical pixel column, no feathering
+            // and no cross-column connections.
+            const float barThickness =
+                std::max(trace.envelopeColumnWidth * 1.05f + 0.02f, 1.0f / pixelScale_);
             const float alpha = selected ? 1.0f
                                          : (hovered ? 1.0f : (hasSelection ? 0.86f : 0.96f));
             backend_.drawLineSegments(trace.envelopeSegments, color.withAlpha(alpha),
-                                      trace.envelopeColumnWidth);
+                                      barThickness);
             return;
         }
         if (trace.polyline.size() < 2) {
             return;
         }
         if (selected) {
-            backend_.drawPolyline(trace.polyline, color.withAlpha(0.09f), 7.0f);
-            backend_.drawPolyline(trace.polyline, color.withAlpha(0.19f), 3.6f);
-            backend_.drawPolyline(trace.polyline, color, 1.85f);
+            backend_.drawPolyline(trace.polyline, color.withAlpha(0.09f), 8.0f);
+            backend_.drawPolyline(trace.polyline, color.withAlpha(0.19f), 4.2f);
+            backend_.drawPolyline(trace.polyline, color, 2.2f);
         } else {
             const float coreAlpha = hovered ? 1.0f : (hasSelection ? 0.84f : 0.96f);
             if (hovered) {
-                backend_.drawPolyline(trace.polyline, color.withAlpha(0.11f), 5.2f);
+                backend_.drawPolyline(trace.polyline, color.withAlpha(0.11f), 6.2f);
             }
             backend_.drawPolyline(trace.polyline, color.withAlpha(coreAlpha),
-                                  hovered ? 1.75f : 1.4f);
+                                  hovered ? 2.0f : 1.65f);
         }
     };
 
@@ -2646,10 +2647,11 @@ void App::drawOverview(const Layout& layout) {
         }
         const Color color = channel.color.withAlpha(selected ? 0.86f : 0.54f);
         if (!trace.envelopeSegments.empty()) {
-            backend_.drawLineSegments(trace.envelopeSegments, color,
-                                      trace.envelopeColumnWidth);
+            const float barThickness = std::max(
+                trace.envelopeColumnWidth * 1.05f + 0.02f, 1.0f / pixelScale_);
+            backend_.drawLineSegments(trace.envelopeSegments, color, barThickness);
         } else if (trace.polyline.size() >= 2) {
-            backend_.drawPolyline(trace.polyline, color, selected ? 1.2f : 0.95f);
+            backend_.drawPolyline(trace.polyline, color, selected ? 1.35f : 1.05f);
         }
     };
     for (int i = 0; i < static_cast<int>(capture_->channels.size()); ++i) {
