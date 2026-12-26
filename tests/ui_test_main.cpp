@@ -127,7 +127,17 @@ public:
             channel.subtitle = "Fake input " + std::to_string(ch);
             channel.color = ch == 0 ? sv::Color::fromHex(0x4DD9FF) : sv::Color::fromHex(0xFFB454);
             channel.samples.resize(static_cast<size_t>(count));
-            const float scale = ch == 0 ? ch0Scale : ch1Scale;
+            const auto scaleFor = [&](int channel) {
+                if (channel == 0) {
+                    return acquireCount.load() > 0 && ch0ScaleAfterFirstAcquire > 0.0f
+                               ? ch0ScaleAfterFirstAcquire
+                               : ch0Scale;
+                }
+                return acquireCount.load() > 0 && ch1ScaleAfterFirstAcquire > 0.0f
+                           ? ch1ScaleAfterFirstAcquire
+                           : ch1Scale;
+            };
+            const float scale = scaleFor(ch);
             for (size_t i = 0; i < channel.samples.size(); ++i) {
                 const double phase = std::fmod(
                     static_cast<double>(i) / static_cast<double>(rate) * 2000.0, 1.0);
@@ -196,6 +206,8 @@ public:
     std::atomic<int> acquireCount{0};
     float ch0Scale = 1.0f;
     float ch1Scale = 1.0f;
+    float ch0ScaleAfterFirstAcquire = 0.0f;
+    float ch1ScaleAfterFirstAcquire = 0.0f;
     bool triggerTimeout = false;
     int triggerTimeoutsRemaining = 0;
     sv::CaptureFailure lastFailureValue = sv::CaptureFailure::None;
@@ -634,6 +646,29 @@ void testVdivControlsAndTimebaseLimit() {
         click(options.scheduledInputs, 1, 248.0f, 79.0f);  // AUTO RANGE
         click(options.scheduledInputs, 20, 248.0f, 79.0f); // press again
         const ScenarioResult r = runScenario("47_auto_range_stable", std::move(options));
+        CHECK(r.state.request.channels[0].vdivMv == 20);
+        CHECK(fake->lastRequestSnapshot().channels[0].vdivMv == 20);
+        CHECK(fake->acquireCount.load() >= 2);
+    }
+
+    // User scenario: natural noise measured as ~85 mV on a coarse 1 V/div
+    // frame selects 20 mV/div; after recapture it measures only ~20 mV. A
+    // second AUTO RANGE press must keep the AUTO-selected 20 mV/div instead of
+    // shrinking to 10 mV/div.
+    {
+        auto fake = std::make_shared<FakeExternalSource>();
+        fake->ch0Scale = 0.0425f; // 0 .. 85 mV on the initial coarse capture
+        fake->ch0ScaleAfterFirstAcquire = 0.01f; // 0 .. 20 mV after recapture
+        sv::AppOptions options;
+        options.captureSource = fake;
+        options.initialCapture = fake->makeCapture();
+        options.captureRequest.channels[0].vdivMv = 1000;
+        options.captureRequest.channels[1].vdivMv = 1000;
+        options.screenshotFrames = 10;
+        options.screenshotDelayMs = 450;
+        click(options.scheduledInputs, 1, 248.0f, 79.0f);  // AUTO RANGE
+        click(options.scheduledInputs, 20, 248.0f, 79.0f); // press again
+        const ScenarioResult r = runScenario("48_auto_range_noise_stable", std::move(options));
         CHECK(r.state.request.channels[0].vdivMv == 20);
         CHECK(fake->lastRequestSnapshot().channels[0].vdivMv == 20);
         CHECK(fake->acquireCount.load() >= 2);

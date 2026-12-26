@@ -3166,6 +3166,7 @@ void App::stepChannelVdiv(int channel, int direction) {
     if (channel == 0) {
         request_.vdivMv = value;
     }
+    lastAutoVdivMv_[channel] = 0;
     markConfigChanged(true);
 }
 
@@ -3368,6 +3369,8 @@ void App::setCaptureMode(uint8_t mask) {
     const AutoTimebasePlan plan = planAutoTimebase(span, mask);
     request_.sampleRateHz = plan.sampleRateHz;
     request_.samplesPerChannel = plan.samplesPerChannel;
+    lastAutoVdivMv_[0] = 0;
+    lastAutoVdivMv_[1] = 0;
     autoTimebasePending_ = false;
     autoTimebaseDeadlineNs_ = 0;
     markConfigChanged(true);
@@ -3553,10 +3556,15 @@ void App::autoSet() {
                 std::abs(center) <= kMaxCenterDivs * currentDiv;
             const bool reasonablyUtilized =
                 currentCapacity > 0.0 && span >= 0.30 * currentCapacity;
-            if (currentFits && reasonablyUtilized) {
+            // A gear previously chosen by AUTO is sticky while it still fits,
+            // so repeated presses never keep shrinking toward a finer gear on
+            // small/noisy signals. A manual gear change clears this state.
+            const bool previouslyAutoSelected = lastAutoVdivMv_[ch] == currentMv;
+            if (currentFits && (previouslyAutoSelected || reasonablyUtilized)) {
                 chosenMv = currentMv;
             }
         }
+        lastAutoVdivMv_[ch] = chosenMv;
         const double voltsPerCount =
             static_cast<double>(chosenMv) * 10.0 / 235.0 / 1000.0;
         const long offset =

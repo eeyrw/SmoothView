@@ -309,6 +309,7 @@ private:
     bool pendingVerticalFit_ = false;
     bool autoRangePending_ = false;
     uint64_t autoRangeVersion_ = 0;
+    uint16_t lastAutoVdivMv_[2] = {0, 0};
     bool autoTimebasePending_ = false;
     uint64_t autoTimebaseDeadlineNs_ = 0;
 
